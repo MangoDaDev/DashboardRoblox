@@ -471,10 +471,12 @@ function projectDetail(p) {
   body += `<div class="place-card">${link
     ? `${link.icon ? `<img src="${link.icon}" alt="">` : `<div class="ph">${ic('box', 22)}</div>`}
        <div class="grow"><b>${esc(link.gameName || 'Published place')}</b><div class="muted" style="font-size:12px">Place ${esc(link.placeId)} · linked via ${esc(link.source)}${link.at ? ` · <span data-ago="${link.at}"></span>` : ''}</div></div>
-       ${studioBtn(p.name, 'btn sm primary', 'Open in Studio')}
-       <button class="btn sm ghost" data-action="place-unlink" data-name="${n}" title="Unlink this place">${ic('close', 13)}</button>`
-    : `<div class="ph">${ic('box', 22)}</div><div class="grow"><b>No published place linked</b><div class="muted" style="font-size:12px">Found automatically once Studio connects to this project's Rojo port, or link one yourself.</div></div>
-       <button class="btn sm" data-action="place-link" data-name="${n}">${ic('link', 13)}Link place…</button>`}</div>`;
+              <button class="btn sm ghost" data-action="place-unlink" data-name="${n}" title="Unlink this place">${ic('close', 13)}</button>`
+    : places.length
+      ? `<div class="ph">${ic('box', 22)}</div><div class="grow"><b>Not published yet</b><div class="muted" style="font-size:12px">Open in Studio opens your new place. Publish it from Studio and Project Hub links the published game by itself.</div></div>
+         ${studioBtn(p.name, 'btn sm primary', 'Open in Studio')}<button class="btn sm ghost" data-action="place-link" data-name="${n}" title="Already published? Link it">${ic('link', 13)}</button>`
+      : `<div class="ph">${ic('box', 22)}</div><div class="grow"><b>No published game linked</b><div class="muted" style="font-size:12px">Found by itself once you open the game in Studio and Rojo connects, or link it yourself.</div></div>
+         <button class="btn sm" data-action="place-link" data-name="${n}">${ic('link', 13)}Link game…</button>`}</div>`;
   if (isRepo) {
     const c0 = p.commits && p.commits[0];
     body += `<div class="dstats">
@@ -488,11 +490,6 @@ function projectDetail(p) {
         return `<li class="${isDir ? '' : 'click'}" ${isDir ? '' : `data-action="diff-working" data-name="${n}" data-rel="${esc(c.path)}" data-x="${x}"`}><span class="xy ${x}">${x}</span><span class="grow mono" style="font-size:12.5px">${esc(c.path)}</span></li>`;
       }).join('')}${p.changeCount > 30 ? `<li class="faint click" data-action="code-changes" data-name="${n}">…and ${p.changeCount - 30} more. Open in Code</li>` : ''}</ul>`;
     }
-  }
-  if (places.length) {
-    body += `<h3>Local place files <span class="badge">${places.length}</span></h3><ul class="ul">${places.slice(0, 8).map(pl => `
-      <li><span style="color:#ff9a62;display:inline-flex">${ic('box', 14)}</span><span class="grow">${esc(pl.rel)}</span><span class="when">${fmtSize(pl.size)} · <span data-ago="${pl.mtime}"></span></span>
-      <button class="btn sm" data-action="studio-file" data-path="${esc(pl.path)}">Open</button></li>`).join('')}</ul>`;
   }
   if (isRepo && p.commits && p.commits.length) {
     const commits = [...p.commits, ...(S.extraCommits.get(p.name) || [])];
@@ -533,7 +530,6 @@ function projectMoreMenu(name, x, y) {
     items.push({ label: p.excluded ? 'Turn AutoSync on for this project' : 'Turn AutoSync off for this project', icon: p.excluded ? 'play' : 'pause', run: () => toggleExclude(name) });
   }
   if (p.hasWally) items.push({ label: 'Wally install', icon: 'package', run: () => wally(name) });
-  for (const r of rojoFor(name)) items.push({ label: `Build ${r.file === 'default.project.json' ? 'place' : r.file} and open a test copy`, icon: 'hammer', run: () => buildPlace(r.key) });
   items.push({ label: link ? 'Change linked place…' : 'Link a published place…', icon: 'link', run: () => linkPlaceDialog(name) });
   contextMenu(x, y, items);
 }
@@ -627,7 +623,6 @@ function rojoRow(r) {
     <div class="rstatus"><span class="pill ${st}"><i></i>${label}</span>${small}</div>
     <div class="ractions">
       ${studioBtn(r.name, 'btn ghost icon', '')}
-      <button class="btn ghost icon" data-action="rojo-build" data-key="${esc(r.key)}" title="Build a .rbxl from this project and open the copy in Studio">${ic('hammer', 15)}</button>
       <button class="btn ghost icon" data-action="rojo-logs" data-key="${esc(r.key)}" title="${logsOpen ? 'Hide' : 'Show'} Rojo output" style="${logsOpen ? 'color:var(--text)' : ''}">${ic('terminal', 15)}</button>
       ${active
         ? `<button class="btn sm" data-action="rojo-restart" data-key="${esc(r.key)}">${ic('refresh', 13)}Restart</button><button class="btn sm danger" data-action="rojo-stop" data-key="${esc(r.key)}">${ic('stop', 13)}Stop</button>`
@@ -744,6 +739,7 @@ VIEWS.settings = {
         ${a ? a.tasks.map(task).join('') : ''}
       </div>
       <div class="card"><h2>Rojo ${ic('server', 15)}</h2>
+        ${tg('setting', 'autoConnectStudio', 'Auto-connect Rojo when I open a game in Studio', 'While Project Hub is open, opening one of your linked games in Studio (from anywhere) starts its Rojo and connects. Off = you press Connect yourself.', s.autoConnectStudio !== false)}
         ${tg('setting', 'autoRestart', 'Auto re-serve', 'If a Rojo serve crashes or fails to start, keep trying again.', s.autoRestart)}
         ${num('setting', 'restartMaxDelay', 'Longest wait between retries', 'Retries wait 2s, then 4s, 8s… up to this.', s.restartMaxDelay, 2, 600, 'sec')}
         ${num('setting', 'rojoBasePort', 'First port for "Give each a free port"', 'New ports are handed out from here upward.', s.rojoBasePort, 1024, 65000, '')}
@@ -1024,7 +1020,6 @@ function treeMenu(p, isDir, x, y) {
   const dir = isDir ? p : p.slice(0, p.lastIndexOf('\\'));
   const items = [];
   if (!isDir) items.push({ label: 'Open', icon: 'file', run: () => openFile(p) });
-  if (/\.rbxlx?$/i.test(p)) items.push({ label: 'Open in Studio', icon: 'box', run: () => act('studio:openFile', 'Opening in Roblox Studio…', p) });
   if (!isDir && p_isRepo()) items.push({ label: 'File history', icon: 'history', run: () => { openFile(p).then(() => { C.side = 'history'; renderCode(); }); } });
   items.push({ label: 'New file here', icon: 'plus', run: () => newEntry(false, dir) }, { label: 'New folder here', icon: 'folderPlus', run: () => newEntry(true, dir) }, '-',
     { label: 'Rename…', icon: 'edit', run: () => renameEntry(p) },
@@ -1112,7 +1107,7 @@ function renderPreview(t) {
   const isPlace = /\.rbxlx?$/i.test(t.path);
   let body;
   if (d.kind === 'image') body = `<div class="img-wrap"><img src="${d.dataUrl}" alt=""></div>`;
-  else if (d.kind === 'binary') body = `<div class="empty"><div><div class="big">${ic(isPlace ? 'box' : 'file', 42)}</div>${isPlace ? 'Roblox place file.' : 'This is a binary file, so it can\'t be edited here.'}<div style="margin-top:12px;display:flex;gap:8px;justify-content:center">${isPlace ? `<button class="btn primary" data-action="studio-file" data-path="${esc(t.path)}">${ic('box', 14)}Open in Studio</button>` : ''}<button class="btn" data-action="open-path" data-path="${esc(t.path)}">${ic('external', 14)}Open with default app</button></div></div></div>`;
+  else if (d.kind === 'binary') body = `<div class="empty"><div><div class="big">${ic(isPlace ? 'box' : 'file', 42)}</div>${isPlace ? 'Roblox place file.' : 'This is a binary file, so it can\'t be edited here.'}<div style="margin-top:12px;display:flex;gap:8px;justify-content:center"><button class="btn" data-action="open-path" data-path="${esc(t.path)}">${ic('external', 14)}Open with default app</button></div></div></div>`;
   else body = `<div class="empty">Too big to open here (${fmtSize(d.size)}).<div style="margin-top:12px"><button class="btn" data-action="open-path" data-path="${esc(t.path)}">${ic('external', 14)}Open with default app</button></div></div>`;
   setHTML($('#pv-host'), body);
 }
@@ -1203,6 +1198,7 @@ async function openConnect(name) {
   const r = await act('studio:openConnect', null, name);
   if (!r || r.ok === false) return;
   if (r.mode === 'auto') toast(`Opening in Studio. Rojo will connect by itself (port ${r.port}).`, 'ok', 6000);
+  else if (r.mode === 'default') toast('Opening the local place. Rojo is on its default port, so in Studio just press Connect when Rojo offers it (Plugins tab → Rojo). Once you publish, opening the game connects by itself.', 'ok', 12000);
   else if (r.mode === 'maybe') toast(`Opening the local place. If Rojo doesn't connect by itself, click Connect in the Rojo plugin (port ${r.port}). When you publish it, Project Hub links the published game for you and Rojo keeps syncing.`, 'ok', 10000);
   else if (r.port) toast(`Opening in Studio. Connect Rojo on port ${r.port}.`, 'ok', 6000);
 }
@@ -1241,6 +1237,7 @@ async function newProjectWizard(preset = {}) {
     ov.classList.add('show');
   };
   const off = hub.on('create:progress', p => { state[p.step] = p; draw(); });
+  ov.onclick = null; // stray clicks must not hide the progress screen while it works
   draw();
   const res = await hub.invoke('project:create', { name: v.name.trim(), source: v.source, place: v.place, github: v.github, wally: v.wally, open: v.open });
   off();

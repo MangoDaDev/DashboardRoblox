@@ -36,7 +36,7 @@ const SETTING_DEFAULTS = {
   autoRestart: true, restartMaxDelay: 60, rojoBasePort: 34872,
   scanIntervalMin: 2, showAttention: true,
   editorFontSize: 14, editorWordWrap: false, editorMinimap: true, editorTabSize: 4, editorAutoSave: false,
-  closeToTray: true,
+  closeToTray: true, autoConnectStudio: true,
 };
 const settings = { ...SETTING_DEFAULTS, serving: [], shortcutsCreated: false, trayHintShown: false, dismissed: {}, placeLinks: {}, placeUnlinked: {}, serveHistory: [], pendingPublish: [] };
 try { Object.assign(settings, JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))); } catch { /* first run */ }
@@ -618,7 +618,9 @@ function endServeRecord(s) {
   s.runningSince = null;
   saveSettings();
 }
-async function startServe(key, auto = false) {
+// portOverride: serve on a different port than the project file says (used for a new unpublished place's
+// first session, so the Rojo plugin finds it on its default port). Auto-restarts keep the override.
+async function startServe(key, auto = false, portOverride = undefined) {
   const proj = rojoProjects.get(key);
   const s = getServe(key);
   if (!proj) return { ok: false, error: 'Project not found' };
@@ -628,7 +630,9 @@ async function startServe(key, auto = false) {
   s.wantRunning = true;
   setServing(key, true);
   if (proj.parseError) return failStart(s, proj.parseError, false);
-  const port = proj.port;
+  if (portOverride !== undefined) s.portOverride = portOverride;
+  else if (!auto) s.portOverride = null;
+  const port = s.portOverride || proj.port;
   const other = [...serves.values()].find(o => o !== s && o.proc && o.port === port);
   if (other) return failStart(s, `Port ${port} is already used by ${projLabel(other.key)}. Change one of the ports.`, false);
   if (!(await portFree(port))) return failStart(s, `Port ${port} is in use by another program`, true);
@@ -646,7 +650,13 @@ async function startServe(key, auto = false) {
       const line = raw.replace(ANSI, '').trimEnd();
       if (!line.trim()) continue;
       pushLog(s, line);
-      if (/listening/i.test(line) && s.status === 'starting') { s.status = 'running'; s.runningSince = Date.now(); s.backoff = 0; s.failNotified = false; emitServe(key); }
+      if (/listening/i.test(line) && s.status === 'starting') {
+        s.status = 'running'; s.runningSince = Date.now(); s.backoff = 0; s.failNotified = false; emitServe(key);
+        // Keep the Rojo plugin's memory of this game's port in step with where it's actually serving.
+        const link = settings.placeLinks[proj.name];
+        const main = [...rojoProjects.values()].find(x => x.name === proj.name && x.file === 'default.project.json') || proj;
+        if (link && main.key === key && settings.autoConnectStudio) writePriorEndpoint(link.placeId, port, (proj.ids && proj.ids.name) || proj.name);
+      }
       if (/error|failed|panick|could not|couldn't/i.test(line)) s.lastErrLine = line.trim();
     }
   };
@@ -840,7 +850,7 @@ function readPriorEndpoints() {
 }
 // Tell the Rojo plugin "this place connects to this port" and turn on its auto-reconnect,
 // so opening the place in Studio connects Rojo by itself.
-function writePriorEndpoint(placeId, port, projectName) {
+function writePriorEndpoints(entries, autoReconnect = true) {
   let wrote = 0;
   for (const f of studioSettingsFiles()) {
     try {
@@ -849,13 +859,34 @@ function writePriorEndpoint(placeId, port, projectName) {
       const bak = f + '.projecthub-backup';
       if (!fs.existsSync(bak)) fs.writeFileSync(bak, raw);
       j.Rojo_priorEndpoints = j.Rojo_priorEndpoints || {};
-      j.Rojo_priorEndpoints[String(placeId)] = { host: 'localhost', port: String(port), projectName: projectName || '', timestamp: Math.floor(Date.now() / 1000) };
-      j.Rojo_autoReconnect = true;
-      fs.writeFileSync(f, JSON.stringify(j));
+      let changed = j.Rojo_autoReconnect !== autoReconnect;
+      for (const e of entries) {
+        const cur = j.Rojo_priorEndpoints[String(e.placeId)];
+        if (cur && cur.port === String(e.port) && (cur.host || 'localhost') === 'localhost' && cur.projectName === (e.projectName || '')) continue;
+        j.Rojo_priorEndpoints[String(e.placeId)] = { host: 'localhost', port: String(e.port), projectName: e.projectName || '', timestamp: Math.floor(Date.now() / 1000) };
+        changed = true;
+      }
+      j.Rojo_autoReconnect = autoReconnect;
+      if (changed) fs.writeFileSync(f, JSON.stringify(j));
       wrote++;
     } catch (e) { console.error('priorEndpoints', f, e.message); }
   }
   return wrote;
+}
+function publishLinks() { try { syncAllPriorEndpoints(); } catch (e) { console.error(e); } send('places:update', publicLinks()); }
+const writePriorEndpoint = (placeId, port, projectName) => writePriorEndpoints([{ placeId, port, projectName }]);
+// "Auto-connect Rojo when I open a place": make Rojo's memory say the right port for every linked game,
+// so opening it from anywhere (website, Studio start page) connects. Off = turn Rojo's auto-reconnect off.
+function syncAllPriorEndpoints() {
+  if (!settings.autoConnectStudio) { writePriorEndpoints([], false); return; }
+  const entries = [];
+  for (const [name, l] of Object.entries(settings.placeLinks)) {
+    const r = [...rojoProjects.values()].find(x => x.name === name && x.file === 'default.project.json') || [...rojoProjects.values()].find(x => x.name === name);
+    if (!r) continue;
+    const live = getServe(r.key);
+    entries.push({ placeId: l.placeId, port: live.proc ? live.port : r.port, projectName: (r.ids && r.ids.name) || name });
+  }
+  writePriorEndpoints(entries, true);
 }
 const servedAt = (key, port, t) => settings.serveHistory.some(h => h.key === key && h.port === port && h.from - 60000 <= t && t <= h.to + 60000)
   || [...serves.values()].some(s => s.key === key && s.proc && s.port === port && s.runningSince && s.runningSince - 60000 <= t);
@@ -895,7 +926,7 @@ async function detectPlaces() {
   }
   if (changed) saveSettings();
   await fillPlaceInfo();
-  send('places:update', publicLinks());
+  publishLinks();
 }
 async function fillPlaceInfo() {
   const links = Object.entries(settings.placeLinks);
@@ -942,7 +973,7 @@ async function linkPlace(name, input) {
   settings.placeLinks[name] = { placeId: m[1], universeId: null, at: Date.now(), source: 'manual', manual: true };
   saveSettings();
   await fillPlaceInfo();
-  send('places:update', publicLinks());
+  publishLinks();
   return { ok: true };
 }
 function unlinkPlace(name) {
@@ -950,7 +981,7 @@ function unlinkPlace(name) {
   if (l) settings.placeUnlinked[name] = String(l.placeId);
   delete settings.placeLinks[name];
   saveSettings();
-  send('places:update', publicLinks());
+  publishLinks();
   return { ok: true };
 }
 async function openPlace(name) {
@@ -980,7 +1011,22 @@ async function openAndConnect(name) {
     if (localPlace) { const err = await shell.openPath(localPlace.path); return { ok: !err, error: err || null, mode: 'file' }; }
     return { ok: false, error: 'This project has no Rojo project file and no place to open' };
   }
-  const st = await startServe(r.key);
+  // A published place reconnects by itself on the project's own port. An unpublished place (PlaceId 0) can't,
+  // so serve it on Rojo's default port 34872, which the Rojo plugin checks by itself and offers to connect to.
+  const s = getServe(r.key);
+  let want;
+  if (!link && localPlace) {
+    const busy = [...serves.values()].some(o => o !== s && o.proc && o.port === 34872);
+    if (!busy && (s.port === 34872 && s.proc || await portFree(34872))) want = 34872;
+  }
+  if (!link && want === undefined) want = null; // fall back to the project's own port
+  if (link) want = null;
+  const wantPort = want || r.port;
+  if (s.proc && s.port !== wantPort) {
+    stopServe(r.key);
+    for (let i = 0; i < 40 && s.proc; i++) await new Promise(res => setTimeout(res, 125));
+  }
+  const st = s.proc ? { ok: true } : await startServe(r.key, false, want);
   if (st && st.ok === false) return st;
   if (!(await waitForServe(r.key))) return { ok: false, error: getServe(r.key).lastError || 'Rojo did not start' };
   const port = getServe(r.key).port;
@@ -993,10 +1039,10 @@ async function openAndConnect(name) {
   if (!localPlace) return { ok: false, error: 'No place to open yet. Link a published place or add a .rbxl file to the project.', port };
   writePriorEndpoint('0', port, projectName); // unpublished places have PlaceId 0
   // Remember we opened this unpublished place, so when you publish it we can link the new place automatically.
-  settings.pendingPublish = (settings.pendingPublish || []).filter(x => x.name !== name).concat({ name, port, projectName, at: Date.now() });
+  settings.pendingPublish = (settings.pendingPublish || []).filter(x => x.name !== name).concat({ name, port: r.port, projectName, at: Date.now() });
   saveSettings();
   const err = await shell.openPath(localPlace.path);
-  return { ok: !err, error: err || null, mode: 'maybe', port };
+  return { ok: !err, error: err || null, mode: port === 34872 ? 'default' : 'maybe', port };
 }
 
 // Watches Studio's logs: (a) a local place we opened just got published -> link it and remember its Rojo port,
@@ -1024,7 +1070,8 @@ async function studioWatch() {
           if (info.started < pp.at - 20000 || info.started > pp.at + 180000) continue;
           delete settings.placeUnlinked[pp.name];
           settings.placeLinks[pp.name] = { placeId: String(info.placeId), universeId: info.universeId ? String(info.universeId) : null, at: now, source: 'your publish' };
-          writePriorEndpoint(info.placeId, pp.port, pp.projectName);
+          const live = [...serves.values()].find(x => x.proc && x.key.split('/')[0] === pp.name);
+          writePriorEndpoint(info.placeId, live ? live.port : pp.port, pp.projectName);
           settings.pendingPublish = settings.pendingPublish.filter(x => x !== pp);
           linked = true;
           notify('rojo', `${pp.name} is now linked to its published game`, 'Opening it from now on (here, the website or Studio) connects Rojo by itself.');
@@ -1036,11 +1083,11 @@ async function studioWatch() {
         if (now - info.started < 5 * 60000) {
           const name = Object.keys(settings.placeLinks).find(n => String(settings.placeLinks[n].placeId) === String(info.placeId));
           const r = name && ([...rojoProjects.values()].find(x => x.name === name && x.file === 'default.project.json') || [...rojoProjects.values()].find(x => x.name === name));
-          if (r && !getServe(r.key).proc) startServe(r.key, true);
+          if (r && !getServe(r.key).proc && settings.autoConnectStudio) startServe(r.key, true);
         }
       }
     }
-    if (linked) { saveSettings(); await fillPlaceInfo(); send('places:update', publicLinks()); }
+    if (linked) { saveSettings(); await fillPlaceInfo(); publishLinks(); }
   } finally { watchBusy = false; }
 }
 
@@ -1459,6 +1506,7 @@ function setSettings(patch) {
   saveSettings();
   if ('startWithWindows' in patch || 'startHidden' in patch) applyLoginItem();
   if ('scanIntervalMin' in patch) scheduleScans();
+  if ('autoConnectStudio' in patch) syncAllPriorEndpoints();
   if (patch.autoRestart === false) {
     for (const s of serves.values()) if (s.timer) { clearTimeout(s.timer); s.timer = null; s.wantRunning = false; s.status = 'error'; s.retryAt = null; setServing(s.key, false); emitServe(s.key); }
   }
