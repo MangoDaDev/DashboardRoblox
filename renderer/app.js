@@ -1345,7 +1345,7 @@ async function newProjectWizard(preset = {}) {
       { id: 'place', type: 'select', label: 'Studio place', value: preset.place || (templates[0] ? 'template:' + templates[0].file : 'source'), options: [...templates.map(t => ({ value: 'template:' + t.file, label: `Template: ${t.name}` })), { value: 'source', label: 'Copy the place file from the project above' }, { value: 'none', label: 'No place file' }],
         hint: templates.length ? '' : 'Tip: add your own template places in Settings → Templates.' },
       { id: 'github', type: 'select', label: 'GitHub', value: ghOk ? 'private' : 'none', options: ghOk ? [{ value: 'private', label: `New private repo on ${setup.ghUser}` }, { value: 'public', label: `New public repo on ${setup.ghUser}` }, { value: 'none', label: "Don't make a repo (local only)" }] : [{ value: 'none', label: 'GitHub isn\'t set up yet. See Settings → Setup' }] },
-      { id: 'light', type: 'check', label: 'Light copy: only the code Rojo syncs and setup files (skips asset packs, designs, references). Your map and lighting come from the place.', value: true },
+      { id: 'light', type: 'check', label: 'Light copy: only the code Rojo syncs and setup files (skips asset packs, designs, references). Faster, but leaves those folders out.', value: false },
       { id: 'wally', type: 'check', label: 'Install Wally packages (when the project uses Wally)', value: true },
       { id: 'open', type: 'check', label: 'Start Rojo and open it in Studio when it\'s ready', value: true },
     ],
