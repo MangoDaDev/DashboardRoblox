@@ -1,7 +1,7 @@
 {
   "name": "project-hub",
   "productName": "Project Hub",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Code editor, git, AutoSync and Rojo hub for Roblox projects",
   "author": "MangoDaDev",
   "main": "main.js",
@@ -14,21 +14,49 @@
     "electron-builder": "^26.18.0"
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "monaco-editor": "^0.58.0"
   },
   "build": {
     "appId": "com.mangodadev.projecthub",
     "productName": "Project Hub",
     "copyright": "MangoDaDev",
-    "directories": { "output": "dist", "buildResources": "build" },
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
     "files": [
-      "main.js", "preload.js", "icon.js", "package.json",
-      "renderer/**", "assets/**",
-      "node_modules/monaco-editor/min/**", "node_modules/monaco-editor/package.json",
-      "!node_modules/monaco-editor/esm/**", "!node_modules/monaco-editor/dev/**"
+      "main.js",
+      "preload.js",
+      "icon.js",
+      "package.json",
+      "renderer/**",
+      "assets/**",
+      "node_modules/**",
+      "!node_modules/monaco-editor/esm/**",
+      "!node_modules/monaco-editor/dev/**"
     ],
-    "extraResources": [{ "from": "resources", "to": "resources" }],
-    "win": { "target": ["nsis"], "icon": "build/icon.ico", "executableName": "Project Hub" },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "MangoDaDev",
+        "repo": "DashboardRoblox",
+        "releaseType": "release"
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "resources",
+        "to": "resources"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.ico",
+      "executableName": "Project Hub"
+    },
     "nsis": {
       "oneClick": true,
       "perMachine": false,

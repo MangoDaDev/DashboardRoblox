@@ -359,7 +359,10 @@ function renderSync() {
   if (start) meta.push(`<span>Last sync <span data-ago="${start.time}"></span>${problems ? ` · <span style="color:var(--red)">${problems} problem${problems > 1 ? 's' : ''}</span>` : ''}</span>`);
   const paused = a && a.state === 'Disabled';
   const busy = a && a.busy;
-  setHTML($('#sync-card'), `
+  const u = S.update || {};
+  const upd = u.state === 'ready' ? `<button class="btn sm primary upd" data-action="update-install" title="Restart Project Hub to finish updating">${ic('refresh', 13)}Update to ${esc(u.version)}: restart</button>`
+    : u.state === 'downloading' ? `<div class="upd-note">${ic('pull', 12)} Downloading update ${esc(u.version || '')} · ${u.percent || 0}%</div>` : '';
+  setHTML($('#sync-card'), `${upd}
     <div class="head"><span class="dot ${dot}"></span>${label}</div>
     <div class="meta">${meta.join('') || '<span>Waiting for first sync</span>'}</div>
     <div class="grid2">
@@ -868,6 +871,12 @@ VIEWS.settings = {
         ${tg('setting', 'editorAutoSave', 'Auto save', 'Save a second after you stop typing, no Ctrl+S needed.', s.editorAutoSave)}
       </div>
       <div class="card"><h2>App ${ic('sliders', 15)}</h2>
+        ${(() => {
+          const u = S.update || {};
+          const st = { dev: 'Running from source, so updates are off', idle: 'Not checked yet', checking: 'Checking…', latest: `You're on the newest version${u.checkedAt ? ` (checked <span data-ago="${u.checkedAt}"></span>)` : ''}`, downloading: `Downloading ${esc(u.version || '')} · ${u.percent || 0}%`, ready: `Version ${esc(u.version || '')} is downloaded`, error: `Couldn't check: ${esc(u.error || '')}` }[u.state] || '';
+          return `<div class="setting"><div class="grow"><div class="t">Project Hub ${esc(S.version || '')}</div><div class="d">${st}</div></div>${u.state === 'ready' ? `<button class="btn sm primary" data-action="update-install">${ic('refresh', 13)}Restart to update</button>` : `<button class="btn sm" data-action="update-check" ${u.state === 'dev' ? 'disabled' : ''}>${ic('refresh', 13)}Check for updates</button>`}</div>`;
+        })()}
+        ${tg('setting', 'autoUpdate', 'Update automatically', 'Downloads new versions in the background and installs them when you restart or quit. Your other PCs get updates the same way.', s.autoUpdate !== false)}
         ${tg('setting', 'startWithWindows', 'Start with Windows', 'Open Project Hub when you sign in, so Rojo projects start serving again by themselves.', s.startWithWindows)}
         ${tg('setting', 'startHidden', 'Start in the tray', 'When it starts with Windows, stay in the tray instead of opening the window.', s.startHidden)}
         ${tg('setting', 'closeToTray', 'Closing the window keeps it running', 'Off = closing the window quits the app and stops all Rojo serves.', s.closeToTray)}
@@ -1336,6 +1345,7 @@ async function newProjectWizard(preset = {}) {
       { id: 'place', type: 'select', label: 'Studio place', value: preset.place || (templates[0] ? 'template:' + templates[0].file : 'source'), options: [...templates.map(t => ({ value: 'template:' + t.file, label: `Template: ${t.name}` })), { value: 'source', label: 'Copy the place file from the project above' }, { value: 'none', label: 'No place file' }],
         hint: templates.length ? '' : 'Tip: add your own template places in Settings → Templates.' },
       { id: 'github', type: 'select', label: 'GitHub', value: ghOk ? 'private' : 'none', options: ghOk ? [{ value: 'private', label: `New private repo on ${setup.ghUser}` }, { value: 'public', label: `New public repo on ${setup.ghUser}` }, { value: 'none', label: "Don't make a repo (local only)" }] : [{ value: 'none', label: 'GitHub isn\'t set up yet. See Settings → Setup' }] },
+      { id: 'light', type: 'check', label: 'Light copy: only the code Rojo syncs and setup files (skips asset packs, designs, references). Your map and lighting come from the place.', value: true },
       { id: 'wally', type: 'check', label: 'Install Wally packages (when the project uses Wally)', value: true },
       { id: 'open', type: 'check', label: 'Start Rojo and open it in Studio when it\'s ready', value: true },
     ],
@@ -1358,7 +1368,7 @@ async function newProjectWizard(preset = {}) {
   const off = hub.on('create:progress', p => { state[p.step] = p; draw(); });
   ov.onclick = null; // stray clicks must not hide the progress screen while it works
   draw();
-  const res = await hub.invoke('project:create', { name: v.name.trim(), source: v.source, place: v.place, github: v.github, wally: v.wally, open: v.open });
+  const res = await hub.invoke('project:create', { name: v.name.trim(), source: v.source, place: v.place, github: v.github, wally: v.wally, open: v.open, light: v.light });
   off();
   if (!res.ok && !state.error) state.error = { detail: res.error };
   draw(res);
@@ -1496,6 +1506,10 @@ document.addEventListener('click', async e => {
     case 'place-open': act('place:open', 'Opening in Roblox Studio…', d.name); break;
     case 'open-connect': openConnect(d.name); break;
     case 'clone': cloneDialog(); break;
+    case 'update-check': act('update:check'); break;
+    case 'update-install':
+      if (C.tabs.some(t => t.dirty) && !confirm('Some files have unsaved changes. Restart and update anyway?')) break;
+      act('update:install', 'Updating. Project Hub will reopen by itself.'); break;
     case 'git-init': gitInitAction(d.name); break;
     case 'git-create': repoDialogCreate(d.name); break;
     case 'git-connect': repoDialogConnect(d.name); break;
@@ -1640,6 +1654,7 @@ hub.on('log:update', entries => { S.log = entries; indexLog(); render(); });
 hub.on('autosync:status', a => { S.autosync = a; render(); });
 hub.on('config:update', c => { S.config = c; render(); });
 hub.on('places:update', p => { S.places = p; for (const el of $$('#plist .prow, #rrows .rrow')) el._html = null; render(); });
+hub.on('update:status', u => { S.update = u; render(); });
 hub.on('icons:custom', m => { S.customIcons = m || {}; for (const el of $$('#plist .prow, #rrows .rrow')) el._html = null; render(); });
 hub.on('rojo:projects', list => { S.rojo = new Map(list.map(r => [r.key, r])); render(); });
 hub.on('rojo:serve', ({ key, serve }) => { const r = S.rojo.get(key); if (r) { r.serve = serve; render(); } });
@@ -1667,5 +1682,6 @@ async function refreshSetup() { try { S.setup = await hub.invoke('setup:status')
   setInterval(tick, 1000);
   refreshSetup();
   hub.invoke('app:version').then(v => { S.version = v; });
+  hub.invoke('update:status').then(u => { S.update = u; render(); });
   loadMonaco().catch(() => {}); // warm up the editor in the background
 })();

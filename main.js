@@ -36,7 +36,7 @@ const SETTING_DEFAULTS = {
   autoRestart: true, restartMaxDelay: 60, rojoBasePort: 34872,
   scanIntervalMin: 2, showAttention: true,
   editorFontSize: 14, editorWordWrap: false, editorMinimap: true, editorTabSize: 4, editorAutoSave: false,
-  closeToTray: true, autoConnectStudio: true,
+  closeToTray: true, autoConnectStudio: true, autoUpdate: true,
 };
 const settings = { ...SETTING_DEFAULTS, serving: [], shortcutsCreated: false, trayHintShown: false, dismissed: {}, placeLinks: {}, placeUnlinked: {}, serveHistory: [], pendingPublish: [] };
 try { Object.assign(settings, JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))); } catch { /* first run */ }
@@ -1431,6 +1431,24 @@ function blankProjectFiles(name, port) {
     'README.md': `# ${name}\n\nMade with Project Hub. Serve with \`rojo serve\` (port ${port}).\n`,
   };
 }
+// Which files a new project copies from an existing one. Only committed files (never leftover junk),
+// and in "light" mode only what Rojo syncs ($path folders) plus root setup files (project/rokit/wally/selene/...).
+async function templateFiles(src, light) {
+  let files;
+  if (src.gitType === 'repo') files = (await git(src.dir, ['ls-files', '-z'])).out.split('\0').filter(Boolean);
+  else files = await walkFiles(src.dir);
+  files = files.filter(f => !/\.rbxlx?(\.lock)?$/i.test(f) && !/^\.git\//.test(f));
+  if (!light) return files;
+  const keep = new Set();
+  for (const pj of files.filter(f => /^[^/]+\.project\.json$/i.test(f))) {
+    try {
+      const txt = fs.readFileSync(path.join(src.dir, pj), 'utf8');
+      for (const m of txt.matchAll(/"\$path"\s*:\s*"([^"]+)"/g)) keep.add(m[1].replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/$/, ''));
+    } catch { /* unreadable project file */ }
+  }
+  const rootSetup = f => !f.includes('/') && (/\.(toml|json|lock|md|yml|yaml|luaurc)$/i.test(f) || f.startsWith('.'));
+  return files.filter(f => rootSetup(f) || [...keep].some(k => f === k || f.startsWith(k + '/')));
+}
 async function freePortForNew() {
   const used = new Set([...rojoProjects.values()].map(r => r.port));
   let p = Number(settings.rojoBasePort) || 34872;
@@ -1453,7 +1471,7 @@ async function createProject(opts) {
     fs.mkdirSync(dir, { recursive: true });
     const src = opts.source && projects.get(opts.source);
     if (src) {
-      const files = (await listAllFiles(src.name)).filter(f => !/\.rbxlx?(\.lock)?$/i.test(f) && !/^\.git\//.test(f));
+      const files = await templateFiles(src, opts.light !== false);
       for (const f of files) {
         const from = path.join(src.dir, f), to = path.join(dir, f);
         try { if (fs.statSync(from).isFile()) { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(from, to); } } catch { /* vanished */ }
@@ -1609,6 +1627,42 @@ function openTerminal(p) {
   const wt = path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps', 'wt.exe');
   if (fs.existsSync(wt)) spawn(wt, ['-d', dir], { detached: true, stdio: 'ignore' }).unref();
   else spawn('cmd.exe', ['/c', 'start', 'powershell', '-NoExit'], { cwd: dir, detached: true, stdio: 'ignore' }).unref();
+  return { ok: true };
+}
+
+// ================================================================ auto-update (from GitHub releases of the DashboardRoblox repo)
+let updater = null;
+let updateState = { state: app.isPackaged ? 'idle' : 'dev' };
+function setUpdate(patch) { updateState = { ...updateState, ...patch }; send('update:status', updateState); }
+function initUpdater() {
+  if (!app.isPackaged) return;
+  try { updater = require('electron-updater').autoUpdater; } catch (e) { console.error('updater', e); return; }
+  updater.autoDownload = true;
+  updater.autoInstallOnAppQuit = true;
+  updater.on('checking-for-update', () => setUpdate({ state: 'checking', error: null }));
+  updater.on('update-available', i => setUpdate({ state: 'downloading', version: i.version, percent: 0 }));
+  updater.on('update-not-available', () => setUpdate({ state: 'latest', checkedAt: Date.now() }));
+  updater.on('download-progress', p => setUpdate({ state: 'downloading', percent: Math.round(p.percent || 0) }));
+  updater.on('update-downloaded', i => {
+    setUpdate({ state: 'ready', version: i.version });
+    notify('app', `Project Hub ${i.version} is ready`, 'Restart Project Hub to update. It also updates by itself the next time you quit.');
+  });
+  updater.on('error', e => setUpdate({ state: 'error', error: String((e && e.message) || e).split('\n')[0] }));
+  const check = () => { if (settings.autoUpdate && updateState.state !== 'ready' && updateState.state !== 'downloading') updater.checkForUpdates().catch(() => {}); };
+  setTimeout(check, 20000);
+  setInterval(check, 3 * 3600 * 1000);
+}
+async function checkUpdates() {
+  if (!updater) return { ok: false, error: 'Updates only work in the installed app' };
+  try { await updater.checkForUpdates(); return { ok: true }; } catch (e) { return { ok: false, error: String(e.message || e).split('\n')[0] }; }
+}
+function installUpdate() {
+  if (!updater || updateState.state !== 'ready') return { ok: false, error: 'No update is ready yet' };
+  quitting = true;
+  for (const s of serves.values()) { if (s.timer) clearTimeout(s.timer); if (s.proc) { endServeRecord(s); s.proc.kill(); } }
+  clearTimeout(saveTimer);
+  try { fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2)); } catch { /* ignore */ }
+  setImmediate(() => updater.quitAndInstall(true, true)); // silent install, reopen afterwards
   return { ok: true };
 }
 
@@ -1779,6 +1833,9 @@ const handlers = {
   'templates:remove': file => removeTemplate(file),
   'project:create': opts => createProject(opts),
   'app:version': () => app.getVersion(),
+  'update:status': () => updateState,
+  'update:check': () => checkUpdates(),
+  'update:install': () => installUpdate(),
   'studio:openFile': async p => { const f = safePath(p); if (!/\.rbxlx?$/i.test(f)) return { ok: false, error: 'Not a Roblox place file' }; const err = await shell.openPath(f); return { ok: !err, error: err || null }; },
   'fs:list': dir => listDir(dir),
   'fs:read': file => readFileForEdit(file),
@@ -1807,6 +1864,7 @@ app.whenReady().then(async () => {
   applyLoginItem();
   createWindow(!process.argv.includes('--hidden'));
 
+  initUpdater();
   await ensureAutoSync();
   if (!config.githubUser) ghUser().then(u => { if (u) { config.githubUser = u; writeConfig(); send('config:update', config); } });
   loadLog(true);
