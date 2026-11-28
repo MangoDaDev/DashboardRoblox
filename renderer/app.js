@@ -830,6 +830,7 @@ VIEWS.settings = {
         srow(!!su.rojo, 'Rojo', su.rojo ? `Installed (${esc(su.rojo)})` : 'Syncs your code into Studio.', su.rokit ? sbtn('install-rojo', 'Install Rojo', true) : ''),
         srow(su.rojoPlugin, 'Rojo plugin in Studio', su.rojoPlugin ? 'Installed' : 'Lets Studio connect to Rojo.', su.rojo ? sbtn('install-rojo-plugin', 'Install plugin', true) : ''),
         srow(su.studio, 'Roblox Studio', su.studio ? 'Installed' : 'Install Roblox Studio from roblox.com/create.'),
+        `<div class="setting"><span class="st ok">${ic('folder', 14)}</span><div class="grow"><div class="t">Projects folder</div><div class="d mono">${esc(c.projectsDir || '')}</div></div><button class="btn sm" data-action="pick-folder">${ic('folderOpen', 13)}Change…</button></div>`,
         srow(su.autosync, 'AutoSync', su.autosync ? 'Installed and scheduled' : 'The background sync is missing or incomplete on this PC.', sbtn('autosync', 'Set up AutoSync', true)),
       ].join('')}</div>`;
     const tpl = S.templates || [];
@@ -887,7 +888,8 @@ VIEWS.settings = {
         ${tg('setting', 'notifyRojo', '· Rojo crashes', 'When a serve crashes or keeps failing.', s.notifyRojo)}
       </div>
       <div class="card"><h2>Folders ${ic('folder', 15)}</h2>
-        ${txt('config', 'projectsDir', 'Projects folder', 'Where your projects live. AutoSync and Project Hub both use this.', c.projectsDir, true)}
+        <div class="setting"><div class="grow"><div class="t">Projects folder</div><div class="d">Where your projects live. AutoSync, new projects and clones all use this folder.</div><div class="d mono" style="margin-top:3px;color:var(--text)">${esc(c.projectsDir || '')}</div></div>
+          <button class="btn sm primary" data-action="pick-folder">${ic('folderOpen', 13)}Choose…</button><button class="btn sm" data-action="open-path" data-path="${esc(c.projectsDir || '')}">${ic('external', 13)}Open</button></div>
         ${folder('AutoSync settings file', S.paths.config || '')}
         ${folder('AutoSync log', S.paths.log || '')}
         ${folder('AutoSync script', S.paths.script || '')}
@@ -1506,6 +1508,7 @@ document.addEventListener('click', async e => {
     case 'place-open': act('place:open', 'Opening in Roblox Studio…', d.name); break;
     case 'open-connect': openConnect(d.name); break;
     case 'clone': cloneDialog(); break;
+    case 'pick-folder': { const r = await act('config:pickFolder'); if (r && r.config) { S.config = r.config; S.paths.projects = r.config.projectsDir; S.selected = null; toast(`Projects folder: ${r.config.projectsDir}`, 'ok'); render(); } break; }
     case 'update-check': act('update:check'); break;
     case 'update-install':
       if (C.tabs.some(t => t.dirty) && !confirm('Some files have unsaved changes. Restart and update anyway?')) break;
@@ -1683,5 +1686,19 @@ async function refreshSetup() { try { S.setup = await hub.invoke('setup:status')
   refreshSetup();
   hub.invoke('app:version').then(v => { S.version = v; });
   hub.invoke('update:status').then(u => { S.update = u; render(); });
+  if (d.firstRun) welcome();
+})();
+// First start on a new PC: pick the projects folder.
+async function welcome() {
+  const v = await modal({ title: 'Welcome to Project Hub', ok: 'Use this folder', extra: 'Choose a different folder…',
+    text: `Where do you keep your Roblox projects? AutoSync, new projects and GitHub clones all go in this folder.<br><br><span class="mono">${esc(S.config.projectsDir || '')}</span><br><br>You can change it any time in Settings.` });
+  if (v && v._button === 'extra') {
+    const r = await act('config:pickFolder');
+    if (r && r.config) { S.config = r.config; S.paths.projects = r.config.projectsDir; toast(`Projects folder: ${r.config.projectsDir}`, 'ok'); }
+  }
+  hub.invoke('app:welcomed');
+  setView('settings'); // show the setup checklist next
+}
+(function warmUpEditor() {
   loadMonaco().catch(() => {}); // warm up the editor in the background
 })();

@@ -65,6 +65,7 @@ function readConfig() {
   try { return { ...CONFIG_DEFAULTS, ...JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^\uFEFF/, '')) }; }
   catch { return { ...CONFIG_DEFAULTS }; }
 }
+const FIRST_RUN = !fs.existsSync(CONFIG_FILE); // a brand-new PC: ask where the projects folder should be
 let config = readConfig();
 let PROJECTS_DIR = config.projectsDir;
 function writeConfig() { fs.mkdirSync(AUTOSYNC_DIR, { recursive: true }); fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2)); }
@@ -1777,12 +1778,17 @@ function setSettings(patch) {
 const handlers = {
   'app:init': () => ({
     projects: [...projects.values()], rojo: rojoList(), log: logEntries, autosync: autosyncState, scanning,
-    settings: publicSettings(), config, places: publicLinks(), customIcons: customIcons(),
+    settings: publicSettings(), config, places: publicLinks(), customIcons: customIcons(), firstRun: FIRST_RUN && !settings.welcomed,
     paths: { projects: PROJECTS_DIR, autosync: AUTOSYNC_DIR, log: LOG_FILE, script: SCRIPT, config: CONFIG_FILE },
   }),
   'git:rescan': () => { scanAll(); return true; },
   'autosync:action': kind => autosyncAction(kind),
   'config:set': patch => setConfig(patch),
+  'config:pickFolder': async () => {
+    const r = await dialog.showOpenDialog(win, { title: 'Choose your projects folder', defaultPath: fs.existsSync(config.projectsDir) ? config.projectsDir : HOME, properties: ['openDirectory', 'createDirectory'] });
+    if (r.canceled || !r.filePaths[0]) return { ok: false, cancelled: true };
+    return setConfig({ projectsDir: r.filePaths[0] });
+  },
   'settings:set': patch => setSettings(patch),
   'project:sync': name => syncProject(name),
   'project:commit': (name, msg, push) => commitProject(name, msg, push),
@@ -1833,6 +1839,7 @@ const handlers = {
   'templates:remove': file => removeTemplate(file),
   'project:create': opts => createProject(opts),
   'app:version': () => app.getVersion(),
+  'app:welcomed': () => { settings.welcomed = true; saveSettings(); return true; },
   'update:status': () => updateState,
   'update:check': () => checkUpdates(),
   'update:install': () => installUpdate(),
