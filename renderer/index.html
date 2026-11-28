@@ -3,8 +3,10 @@
 <head>
   <meta charset="utf-8">
   <title>Project Hub</title>
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; worker-src 'self' blob:">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="editor.css">
+  <link rel="stylesheet" href="../node_modules/monaco-editor/min/vs/editor/editor.main.css">
 </head>
 <body>
   <div class="app">
@@ -13,6 +15,7 @@
         <img src="../assets/icon.png" alt="">
         <div><b>Project Hub</b><span>Roblox Projects</span></div>
       </div>
+      <button class="palette-btn" data-action="palette">Search or run a command<kbd>Ctrl K</kbd></button>
       <nav id="nav"></nav>
       <div class="sync-card" id="sync-card"></div>
     </aside>
@@ -22,10 +25,30 @@
         <div class="top-actions" id="top-actions"></div>
       </header>
       <section id="view" class="view"></section>
+      <section id="code-root" class="code-root" hidden>
+        <div class="code-side">
+          <div class="side-head"><select id="code-proj" class="select"></select></div>
+          <div class="side-tabs" id="side-tabs"></div>
+          <div class="side-body" id="side-body"></div>
+        </div>
+        <div class="code-main">
+          <div class="tabs" id="tabs"></div>
+          <div class="tab-bar" id="tab-bar"></div>
+          <div class="editor-area">
+            <div id="ed-host" class="host"></div>
+            <div id="diff-host" class="host"></div>
+            <div id="pv-host" class="host pv"></div>
+            <div id="welcome" class="host welcome"></div>
+          </div>
+          <div class="status" id="status"></div>
+        </div>
+      </section>
     </main>
   </div>
+  <div id="overlay"></div>
+  <div id="ctx" class="ctx" hidden></div>
   <div id="toasts"></div>
-  <script src="highlight.js"></script>
+  <script src="../node_modules/monaco-editor/min/vs/loader.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

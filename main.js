@@ -1,21 +1,26 @@
 'use strict';
-// Project Hub - git / AutoSync / Rojo dashboard for "Roblox Projects".
-const { app, BrowserWindow, Tray, Menu, ipcMain, shell, Notification, nativeImage } = require('electron');
+// Project Hub - code editor + git / AutoSync / Rojo / Studio hub for Roblox projects.
+const { app, BrowserWindow, Tray, Menu, ipcMain, shell, Notification, nativeImage, net, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
-const net = require('net');
+const netMod = require('net');
 const { execFile, spawn } = require('child_process');
 const { makeIconPng, makeIco } = require('./icon');
 
 const HOME = os.homedir();
-const PROJECTS_DIR = path.join(HOME, 'Roblox Projects');
 const AUTOSYNC_DIR = path.join(HOME, 'AutoSync');
 const LOG_FILE = path.join(AUTOSYNC_DIR, 'autosync.log');
-const ROJO_STORE = path.join(HOME, '.rokit', 'tool-storage', 'rojo-rbx', 'rojo');
-const APP_ID = 'MangoDaDev.ProjectHub';
-const DEFAULT_ROJO_PORT = 34872;
+const SCRIPT = path.join(AUTOSYNC_DIR, 'autosync.ps1');
+const CONFIG_FILE = path.join(AUTOSYNC_DIR, 'config.json');
+const LOCK_FILE = path.join(AUTOSYNC_DIR, 'autosync.lock');
+const ROKIT = path.join(HOME, '.rokit', 'tool-storage');
+const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
+const ROBLOX_DIR = path.join(LOCALAPPDATA, 'Roblox');
+const STUDIO_LOGS = path.join(ROBLOX_DIR, 'logs');
+const APP_ID = 'com.mangodadev.projecthub';
+const RES_DIR = app.isPackaged ? path.join(process.resourcesPath, 'resources') : path.join(__dirname, 'resources');
 const ASSETS = path.join(__dirname, 'assets');
 const ICON_PNG = path.join(ASSETS, 'icon.png');
 const ICON_ICO = path.join(ASSETS, 'icon.ico');
@@ -23,21 +28,54 @@ const ICON_ICO = path.join(ASSETS, 'icon.ico');
 if (!app.requestSingleInstanceLock()) { app.quit(); return; }
 app.setAppUserModelId(APP_ID);
 
-// ---------------------------------------------------------------- settings
+// ================================================================ app settings
 const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
-const settings = { autoRestart: true, notifications: true, startWithWindows: true, serving: [], shortcutsCreated: false, trayHintShown: false };
+const SETTING_DEFAULTS = {
+  startWithWindows: true, startHidden: true,
+  notifications: true, notifySync: true, notifyRojo: true,
+  autoRestart: true, restartMaxDelay: 60, rojoBasePort: 34872,
+  scanIntervalMin: 2, showAttention: true,
+  editorFontSize: 14, editorWordWrap: false, editorMinimap: true, editorTabSize: 4, editorAutoSave: false,
+  closeToTray: true,
+};
+const settings = { ...SETTING_DEFAULTS, serving: [], shortcutsCreated: false, trayHintShown: false, dismissed: {}, placeLinks: {}, placeUnlinked: {}, serveHistory: [], pendingPublish: [] };
 try { Object.assign(settings, JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))); } catch { /* first run */ }
-function saveSettings() {
-  try { fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true }); fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2)); }
-  catch (e) { console.error('saveSettings', e); }
+// v2 link rule: drop links guessed from Studio logs under the old (too loose) rule; they get re-detected safely.
+if (settings.linkRule !== 2) {
+  for (const [k, l] of Object.entries(settings.placeLinks || {})) if (l.source === 'Studio') delete settings.placeLinks[k];
+  settings.linkRule = 2;
 }
-const publicSettings = () => ({ autoRestart: settings.autoRestart, notifications: settings.notifications, startWithWindows: settings.startWithWindows });
+let saveTimer = null;
+function saveSettings() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try { fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true }); fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2)); }
+    catch (e) { console.error('saveSettings', e); }
+  }, 150);
+}
+const publicSettings = () => { const o = {}; for (const k of Object.keys(SETTING_DEFAULTS)) o[k] = settings[k]; o.dismissed = settings.dismissed; return o; };
 
-// ---------------------------------------------------------------- helpers
+// ================================================================ AutoSync config (shared with autosync.ps1)
+const CONFIG_DEFAULTS = {
+  projectsDir: path.join(HOME, 'Roblox Projects'), githubUser: '',
+  intervalMinutes: 30, runAtLogon: true, shutdownSync: true,
+  pull: true, push: true, cloneNew: true, maxFileMB: 50, commitPrefix: 'auto', exclude: [],
+};
+function readConfig() {
+  try { return { ...CONFIG_DEFAULTS, ...JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^\uFEFF/, '')) }; }
+  catch { return { ...CONFIG_DEFAULTS }; }
+}
+let config = readConfig();
+let PROJECTS_DIR = config.projectsDir;
+function writeConfig() { fs.mkdirSync(AUTOSYNC_DIR, { recursive: true }); fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2)); }
+
+// ================================================================ helpers
 let win = null, tray = null, quitting = false;
 function send(ch, data) { if (win && !win.isDestroyed()) win.webContents.send(ch, data); }
-function notify(title, body) {
+function notify(kind, title, body) {
   if (!settings.notifications || !Notification.isSupported()) return;
+  if (kind === 'sync' && !settings.notifySync) return;
+  if (kind === 'rojo' && !settings.notifyRojo) return;
   const n = new Notification({ title, body, icon: ICON_PNG });
   n.on('click', showWindow);
   n.show();
@@ -45,33 +83,64 @@ function notify(title, body) {
 function run(cmd, args, opts = {}) {
   return new Promise(resolve => {
     execFile(cmd, args, {
-      windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: opts.timeout || 90000, cwd: opts.cwd,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, encoding: 'utf8',
-    }, (err, stdout, stderr) => resolve({ ok: !err, out: stdout || '', err: stderr || (err ? err.message : '') }));
+      windowsHide: true, maxBuffer: 128 * 1024 * 1024, timeout: opts.timeout || 90000, cwd: opts.cwd,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, encoding: opts.buffer ? 'buffer' : 'utf8',
+    }, (err, stdout, stderr) => resolve({ ok: !err, out: stdout || (opts.buffer ? Buffer.alloc(0) : ''), err: String(stderr || (err ? err.message : '')) }));
   });
 }
-const git = (repo, args) => run('git', ['-C', repo, '--no-optional-locks', ...args]);
-const psRun = script => run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { timeout: 30000 });
+const git = (repo, args, opts) => run('git', ['-C', repo, '--no-optional-locks', ...args], opts);
+const psRun = (script, timeout = 30000) => run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { timeout });
+const psq = s => `'${String(s).replace(/'/g, "''")}'`;
 async function pool(items, n, fn) {
   let i = 0;
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
     while (i < items.length) { const it = items[i++]; try { await fn(it); } catch (e) { console.error(e); } }
   }));
 }
+function inside(p, base) { const b = path.resolve(base).toLowerCase(); const r = p.toLowerCase(); return r === b || r.startsWith(b + path.sep); }
 function safePath(p) {
   const r = path.resolve(String(p));
-  for (const base of [PROJECTS_DIR, AUTOSYNC_DIR]) {
-    const b = path.resolve(base).toLowerCase();
-    if (r.toLowerCase() === b || r.toLowerCase().startsWith(b + path.sep)) return r;
-  }
-  throw new Error('That path is outside Roblox Projects');
+  if (inside(r, PROJECTS_DIR) || inside(r, AUTOSYNC_DIR)) return r;
+  throw new Error('That path is outside your projects folder');
 }
 function githubUrl(remote) {
   const m = remote && remote.match(/github\.com[/:]([^/]+)\/(.+?)(\.git)?\/?$/i);
   return m ? `https://github.com/${m[1]}/${m[2]}` : null;
 }
+function stamp(d = new Date()) {
+  const z = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`;
+}
+function appendLog(msg) { try { fs.appendFileSync(LOG_FILE, `${stamp()}  ${msg}\r\n`, 'utf8'); } catch (e) { console.error(e); } }
+function cmpVer(a, b) {
+  const pa = a.split(/[.-]/).map(n => parseInt(n, 10) || 0), pb = b.split(/[.-]/).map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  return 0;
+}
+function rokitTool(owner, name, exe, pinned) {
+  const dir = path.join(ROKIT, owner, name);
+  let vers = [];
+  try { vers = fs.readdirSync(dir).filter(v => fs.existsSync(path.join(dir, v, exe))).sort(cmpVer); } catch { /* none */ }
+  if (!vers.length) return { exe: null, pinned };
+  const version = pinned && vers.includes(pinned) ? pinned : vers[vers.length - 1];
+  return { exe: path.join(dir, version, exe), version, pinned, note: pinned && pinned !== version ? `wants ${pinned}, not installed` : null };
+}
+function pinnedTool(dir, tool) {
+  for (const f of ['rokit.toml', 'aftman.toml', 'foreman.toml']) {
+    let t; try { t = fs.readFileSync(path.join(dir, f), 'utf8'); } catch { continue; }
+    const m = t.match(new RegExp(`${tool}@([\\d.]+)`, 'i'));
+    if (m) return m[1];
+  }
+  return null;
+}
+const projectByName = name => projects.get(name);
+function repoDir(name) {
+  const p = projects.get(name);
+  if (!p) throw new Error('Unknown project');
+  return p.dir;
+}
 
-// ---------------------------------------------------------------- git scanning
+// ================================================================ git scanning
 const projects = new Map();
 let scanning = false, rescanQueued = false;
 
@@ -88,20 +157,20 @@ async function listProjectDirs() {
   return out.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 }
 
-// Local Studio place files (.rbxl / .rbxlx), up to 3 folders deep.
-const PLACE_SKIP = new Set(['.git', 'node_modules', 'Packages', 'ServerPackages', 'DevPackages', '.video-tools']);
+// Local Studio place files (.rbxl / .rbxlx), up to 3 folders deep, skipping hidden/package folders.
+const PLACE_SKIP = new Set(['node_modules', 'Packages', 'ServerPackages', 'DevPackages']);
 async function findPlaces(root) {
   const found = [];
   async function walk(dir, depth) {
     let ents; try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const e of ents) {
+      if (found.length >= 40) return;
       const full = path.join(dir, e.name);
       if (e.isDirectory() && !e.isSymbolicLink()) { if (depth < 3 && !PLACE_SKIP.has(e.name) && !e.name.startsWith('.')) await walk(full, depth + 1); }
-      else if (/\.rbxlx?$/i.test(e.name) && !/\.lock$/i.test(e.name)) {
+      else if (/\.rbxlx?$/i.test(e.name)) {
         let mtime = 0, size = 0; try { const st = await fsp.stat(full); mtime = st.mtimeMs; size = st.size; } catch { /* gone */ }
         found.push({ name: e.name, path: full, rel: path.relative(root, full).replace(/\\/g, '/'), mtime, size });
       }
-      if (found.length >= 40) return;
     }
   }
   await walk(root, 0);
@@ -112,13 +181,15 @@ async function scanRepo(p) {
   const info = { name: p.name, dir: p.dir, gitType: p.gitType, scannedAt: Date.now() };
   info.places = await findPlaces(p.dir);
   info.lastWorked = info.places.reduce((m, pl) => Math.max(m, pl.mtime), 0);
+  info.excluded = config.exclude.map(x => x.toLowerCase()).includes(p.name.toLowerCase());
+  info.hasWally = fs.existsSync(path.join(p.dir, 'wally.toml'));
   if (p.gitType !== 'repo') {
     try { info.lastWorked = Math.max(info.lastWorked, (await fsp.stat(p.dir)).mtimeMs); } catch { /* gone */ }
     return info;
   }
   const [st, lg, rm] = await Promise.all([
     git(p.dir, ['status', '--porcelain=v2', '--branch', '-z']),
-    git(p.dir, ['log', '-n', '25', '--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1e']),
+    git(p.dir, ['log', '-n', '40', '--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1e']),
     git(p.dir, ['remote', 'get-url', 'origin']),
   ]);
   const changes = [];
@@ -142,19 +213,24 @@ async function scanRepo(p) {
     return { hash, short, subject, author, time: Date.parse(date) };
   });
   info.lastCommitTime = info.commits[0] ? info.commits[0].time : 0;
-  // "Last worked on" = newest of: last commit, newest uncommitted file, newest place file.
   let newestChange = 0;
   await Promise.all(changes.slice(0, 300).map(async c => {
-    try { const st = await fsp.stat(path.join(p.dir, c.path)); if (st.mtimeMs > newestChange) newestChange = st.mtimeMs; } catch { /* deleted */ }
+    try { const s = await fsp.stat(path.join(p.dir, c.path)); if (s.mtimeMs > newestChange) newestChange = s.mtimeMs; } catch { /* deleted */ }
   }));
-  info.lastWorked = Math.max(info.lastCommitTime, newestChange, info.lastWorked || 0);
+  info.lastWorked = Math.max(info.lastCommitTime, newestChange, info.lastWorked);
   info.remote = rm.ok ? rm.out.trim() : '';
   info.github = githubUrl(info.remote);
   const gd = path.join(p.dir, '.git');
   info.inProgress = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply'].some(f => fs.existsSync(path.join(gd, f)));
   return info;
 }
-
+async function rescanOne(name) {
+  const p = projects.get(name);
+  if (!p) return;
+  const info = await scanRepo({ name, dir: p.dir, gitType: p.gitType });
+  projects.set(name, info);
+  send('project:update', info);
+}
 async function scanAll() {
   if (scanning) { rescanQueued = true; return; }
   scanning = true; send('scan:state', true);
@@ -172,29 +248,39 @@ async function scanAll() {
     if (rescanQueued) { rescanQueued = false; scanAll(); }
   }
 }
+let scanTimer = null;
+function scheduleScans() {
+  clearInterval(scanTimer);
+  scanTimer = setInterval(scanAll, Math.max(1, Number(settings.scanIntervalMin) || 2) * 60 * 1000);
+}
 
-// ---------------------------------------------------------------- AutoSync log
+// ================================================================ AutoSync log
 let logEntries = [];
 let lastLogKey = null;
 const LINE_RE = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) {2}(.*)$/;
-
 function makeEntry(ts, msg) {
   const e = { ts, time: new Date(ts.replace(' ', 'T')).getTime(), key: ts + msg, project: null, kind: 'info', level: 'info', text: msg, details: [] };
   let m;
-  if ((m = msg.match(/^---- sync start \((\w+)\) ----$/))) { e.kind = 'start'; e.mode = m[1]; e.text = m[1] === 'shutdown' ? 'Shutdown sync' : 'Sync'; return e; }
+  if ((m = msg.match(/^---- sync start \((\w+)\) ----$/))) {
+    e.kind = 'start'; e.mode = m[1];
+    e.text = { shutdown: 'Shutdown sync', commit: 'Commit all', pull: 'Pull all', project: 'Project sync' }[m[1]] || 'Sync';
+    return e;
+  }
   if (msg === '---- sync done ----') { e.kind = 'done'; e.text = 'Sync finished'; return e; }
   if (!(m = msg.match(/^\[(.+?)\] (.*)$/))) return e;
   let proj = m[1], t = m[2];
-  const tail = (s) => { if (s && s.trim()) e.details.push(s.trim()); };
+  const tail = s => { if (s && s.trim()) e.details.push(s.trim()); };
   if (proj === 'clone') {
     if ((m = t.match(/^cloned new repo (.+)$/))) { proj = m[1]; e.kind = 'clone'; e.level = 'ok'; t = 'Cloned from GitHub'; }
     else if ((m = t.match(/^SKIPPED (.+?): (.*)$/))) { proj = m[1]; e.kind = 'clone'; e.level = 'warn'; t = 'Not cloned: ' + m[2]; }
     else if ((m = t.match(/^FAILED (.+?): (.*)$/))) { proj = m[1]; e.kind = 'clone'; e.level = 'error'; t = 'Clone failed'; tail(m[2]); }
     else { proj = null; e.kind = 'clone'; e.level = /failed/i.test(t) ? 'error' : 'warn'; t = /gh repo list failed/.test(t) ? 'Could not list GitHub repos (GitHub CLI not logged in)' : 'Cloning skipped: ' + t.replace(/^skipped: /, ''); }
-  } else if (/^committed/.test(t)) { e.kind = 'commit'; e.level = 'ok'; t = 'Committed changes'; }
+  } else if ((m = t.match(/^committed: (.*)$/))) { e.kind = 'commit'; e.level = 'ok'; t = `Committed "${m[1]}"`; }
+  else if (/^committed/.test(t)) { e.kind = 'commit'; e.level = 'ok'; t = 'Committed changes'; }
   else if (/^pulled/.test(t)) { e.kind = 'pull'; e.level = 'ok'; t = 'Pulled from GitHub'; }
   else if ((m = t.match(/^pushed (\d+) commit/))) { e.kind = 'push'; e.level = 'ok'; t = `Pushed ${m[1]} commit${m[1] === '1' ? '' : 's'}`; }
   else if ((m = t.match(/^pushed new branch (.+)/))) { e.kind = 'push'; e.level = 'ok'; t = `Pushed new branch ${m[1]}`; }
+  else if ((m = t.match(/^restored (.+)$/))) { e.kind = 'restore'; e.level = 'ok'; t = `Restored ${m[1]}`; }
   else if ((m = t.match(/^PULL CONFLICT.*?Fix by hand\.(.*)$/))) { e.kind = 'conflict'; e.level = 'error'; t = 'Pull conflict: not pushed, fix by hand'; tail(m[1]); }
   else if ((m = t.match(/^PUSH FAILED: (.*)$/))) { e.kind = 'push'; e.level = 'error'; t = 'Push failed'; tail(m[1]); }
   else if ((m = t.match(/^COMMIT FAILED: (.*)$/))) { e.kind = 'commit'; e.level = 'error'; t = 'Commit failed'; tail(m[1]); }
@@ -222,8 +308,7 @@ function loadLog(initial) {
     const fresh = idx >= 0 ? entries.slice(idx + 1) : [];
     const problems = fresh.filter(e => e.level === 'error');
     if (problems.length) {
-      const first = problems[0];
-      notify(problems.length === 1 ? `AutoSync: ${first.project || 'problem'}` : `AutoSync: ${problems.length} problems`,
+      notify('sync', problems.length === 1 ? `AutoSync: ${problems[0].project || 'problem'}` : `AutoSync: ${problems.length} problems`,
         problems.slice(0, 3).map(p => `${p.project ? p.project + ': ' : ''}${p.text}`).join('\n'));
     }
     if (fresh.some(e => e.kind === 'done' || e.kind === 'start')) refreshAutosync();
@@ -234,7 +319,7 @@ function loadLog(initial) {
   send('log:update', logEntries);
 }
 
-// ---------------------------------------------------------------- AutoSync tasks
+// ================================================================ AutoSync tasks
 let autosyncState = null;
 async function refreshAutosync() {
   const ps = `$r=@(); foreach($n in 'AutoSync','AutoSync Shutdown'){ $t=Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue; if($t){ $i=$t|Get-ScheduledTaskInfo; $r+=[pscustomobject]@{Name=$n;State="$($t.State)";Next=$(if($i.NextRunTime){$i.NextRunTime.ToString('o')}else{$null});Last=$(if($i.LastRunTime -and $i.LastRunTime.Year -gt 2000){$i.LastRunTime.ToString('o')}else{$null});Result=$i.LastTaskResult} } else { $r+=[pscustomobject]@{Name=$n;State='Missing'} } }; ConvertTo-Json -InputObject $r -Compress`;
@@ -248,53 +333,229 @@ async function refreshAutosync() {
       next: main.Next ? Date.parse(main.Next) : null,
       last: main.Last ? Date.parse(main.Last) : null,
       result: main.Result,
+      busy: fs.existsSync(LOCK_FILE) || main.State === 'Running',
       tasks: tasks.map(t => ({ name: t.Name, state: t.State, next: t.Next ? Date.parse(t.Next) : null, last: t.Last ? Date.parse(t.Last) : null, result: t.Result })),
     };
     send('autosync:status', autosyncState);
     updateTray();
   } catch (e) { console.error('autosync parse', e, res.out); }
 }
+function runScript(args) {
+  if (fs.existsSync(LOCK_FILE)) return { ok: false, error: 'A sync is already running. Try again when it finishes.' };
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT, ...args], { windowsHide: true, detached: false, stdio: 'ignore' });
+  child.on('exit', () => { refreshAutosync(); scanAll(); });
+  setTimeout(refreshAutosync, 800);
+  return { ok: true };
+}
 async function autosyncAction(kind) {
-  const both = verb => `${verb} -TaskName 'AutoSync' | Out-Null; ${verb} -TaskName 'AutoSync Shutdown' | Out-Null`;
-  const scripts = { run: "Start-ScheduledTask -TaskName 'AutoSync'", pause: both('Disable-ScheduledTask'), resume: both('Enable-ScheduledTask') };
-  if (!scripts[kind]) return { ok: false, error: 'Unknown action' };
-  const r = await psRun(scripts[kind]);
+  if (kind === 'run') { const r = await psRun("Start-ScheduledTask -TaskName 'AutoSync'"); setTimeout(refreshAutosync, 700); return { ok: r.ok, error: r.ok ? null : r.err.trim().split('\n')[0] }; }
+  if (kind === 'commit') return runScript(['-Mode', 'commit']);
+  if (kind === 'pull') return runScript(['-Mode', 'pull']);
+  const shutdownVerb = kind === 'resume' && config.shutdownSync ? 'Enable-ScheduledTask' : 'Disable-ScheduledTask';
+  const verb = kind === 'resume' ? 'Enable-ScheduledTask' : 'Disable-ScheduledTask';
+  if (!['pause', 'resume'].includes(kind)) return { ok: false, error: 'Unknown action' };
+  const r = await psRun(`${verb} -TaskName 'AutoSync' | Out-Null; ${shutdownVerb} -TaskName 'AutoSync Shutdown' | Out-Null`);
   setTimeout(refreshAutosync, 700);
-  return { ok: r.ok, error: r.ok ? null : (r.err || r.out).trim().split('\n')[0] };
+  return { ok: r.ok, error: r.ok ? null : r.err.trim().split('\n')[0] };
+}
+// Rewrites the AutoSync task triggers from config (interval, at-logon) and the shutdown task on/off.
+async function applySchedule() {
+  const n = Math.min(1440, Math.max(5, Math.round(Number(config.intervalMinutes) || 30)));
+  const user = `${process.env.USERDOMAIN}\\${process.env.USERNAME}`;
+  const script = [
+    '$tr=@()',
+    config.runAtLogon ? `$l=New-ScheduledTaskTrigger -AtLogOn -User ${psq(user)}; $l.Delay='PT1M'; $tr+=$l` : '',
+    `$tr+=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(${n}) -RepetitionInterval (New-TimeSpan -Minutes ${n})`,
+    "Set-ScheduledTask -TaskName 'AutoSync' -Trigger $tr | Out-Null",
+    `$paused=(Get-ScheduledTask -TaskName 'AutoSync').State -eq 'Disabled'`,
+    config.shutdownSync ? "if(-not $paused){ Enable-ScheduledTask -TaskName 'AutoSync Shutdown' | Out-Null }" : "Disable-ScheduledTask -TaskName 'AutoSync Shutdown' | Out-Null",
+  ].filter(Boolean).join('; ');
+  const r = await psRun(script);
+  setTimeout(refreshAutosync, 500);
+  return r.ok ? { ok: true } : { ok: false, error: 'Could not update the scheduled task: ' + r.err.trim().split('\n')[0] };
+}
+async function setConfig(patch) {
+  const before = { ...config };
+  const num = (v, lo, hi, d) => { const x = Math.round(Number(v)); return Number.isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d; };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (!(k in CONFIG_DEFAULTS)) continue;
+    if (k === 'intervalMinutes') config[k] = num(v, 5, 1440, 30);
+    else if (k === 'maxFileMB') config[k] = num(v, 1, 2000, 50);
+    else if (k === 'exclude') config[k] = Array.isArray(v) ? [...new Set(v.map(String))] : config[k];
+    else if (typeof CONFIG_DEFAULTS[k] === 'boolean') config[k] = !!v;
+    else config[k] = String(v).trim() || CONFIG_DEFAULTS[k];
+  }
+  if (config.projectsDir !== before.projectsDir && !fs.existsSync(config.projectsDir)) { config.projectsDir = before.projectsDir; return { ok: false, error: 'That folder does not exist', config }; }
+  writeConfig();
+  let res = { ok: true };
+  if (['intervalMinutes', 'runAtLogon', 'shutdownSync'].some(k => config[k] !== before[k])) res = await applySchedule();
+  if (config.projectsDir !== before.projectsDir) { PROJECTS_DIR = config.projectsDir; projects.clear(); scanAll(); }
+  else if (String(config.exclude) !== String(before.exclude)) for (const p of projects.values()) { p.excluded = config.exclude.map(x => x.toLowerCase()).includes(p.name.toLowerCase()); send('project:update', p); }
+  send('config:update', config);
+  return { ...res, config };
 }
 
-// ---------------------------------------------------------------- Rojo
+// ================================================================ per-project git actions
+async function syncProject(name) { return runScript(['-Only', name]); }
+async function commitProject(name, message, push) {
+  const dir = repoDir(name);
+  message = String(message || '').trim();
+  if (!message) return { ok: false, error: 'Write a commit message first' };
+  await git(dir, ['add', '-A']);
+  const limit = config.maxFileMB * 1024 * 1024;
+  const staged = (await git(dir, ['diff', '--cached', '--name-only', '--diff-filter=AM', '-z'])).out.split('\0').filter(Boolean);
+  const skipped = [];
+  for (const f of staged) {
+    try { const st = await fsp.stat(path.join(dir, f)); if (st.size > limit) { await git(dir, ['reset', '-q', '--', f]); skipped.push(f); appendLog(`[${name}] NOT COMMITTED (too big, ${Math.round(st.size / 1048576)} MB): ${f}`); } } catch { /* deleted */ }
+  }
+  if (!(await git(dir, ['diff', '--cached', '--name-only'])).out.trim()) { rescanOne(name); return { ok: false, error: 'Nothing to commit' }; }
+  const c = await git(dir, ['commit', '-m', message]);
+  if (!c.ok) return { ok: false, error: c.err.trim().split('\n').pop() };
+  appendLog(`[${name}] committed: ${message.split('\n')[0]}`);
+  let pushed = null;
+  if (push) pushed = await pushProject(name, true);
+  rescanOne(name);
+  return { ok: true, skipped, pushed };
+}
+async function pushProject(name, quiet) {
+  const dir = repoDir(name);
+  const p = projects.get(name);
+  if (!(await git(dir, ['remote', 'get-url', 'origin'])).ok) return { ok: false, error: 'This project has no GitHub remote' };
+  const up = await git(dir, ['rev-parse', '--abbrev-ref', '@{u}']);
+  let r;
+  if (up.ok) {
+    const ahead = parseInt((await git(dir, ['rev-list', '--count', '@{u}..HEAD'])).out, 10) || 0;
+    if (!ahead) return { ok: true, nothing: true };
+    r = await git(dir, ['push'], { timeout: 300000 });
+    appendLog(r.ok ? `[${name}] pushed ${ahead} commit(s)` : `[${name}] PUSH FAILED: ${r.err.trim()}`);
+  } else {
+    const branch = (await git(dir, ['branch', '--show-current'])).out.trim();
+    r = await git(dir, ['push', '-u', 'origin', branch], { timeout: 300000 });
+    appendLog(r.ok ? `[${name}] pushed new branch ${branch}` : `[${name}] PUSH FAILED: ${r.err.trim()}`);
+  }
+  if (!quiet) rescanOne(name);
+  void p;
+  return r.ok ? { ok: true } : { ok: false, error: r.err.trim().split('\n').pop() };
+}
+async function pullProject(name) {
+  const dir = repoDir(name);
+  const r = await git(dir, ['pull', '--rebase', '--autostash'], { timeout: 300000 });
+  if (!r.ok) { await git(dir, ['rebase', '--abort']); rescanOne(name); return { ok: false, error: 'Pull hit a conflict, nothing was changed. Fix it by hand.' }; }
+  if (!/up to date/i.test(r.out)) appendLog(`[${name}] pulled`);
+  rescanOne(name);
+  return { ok: true };
+}
+async function fileAt(name, rev, rel) {
+  const dir = repoDir(name);
+  const r = await git(dir, ['show', `${rev}:${rel}`], { buffer: true });
+  if (!r.ok) return { ok: false, missing: true };
+  const buf = r.out;
+  if (buf.subarray(0, 8000).includes(0)) return { ok: true, binary: true };
+  return { ok: true, text: buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n') };
+}
+async function commitFiles(name, hash) {
+  const dir = repoDir(name);
+  const r = await git(dir, ['show', '--name-status', '--format=', '-M', hash]);
+  return r.out.split('\n').map(l => l.trim()).filter(Boolean).map(l => {
+    const parts = l.split('\t');
+    return { status: parts[0][0], path: parts[parts.length - 1], from: parts.length > 2 ? parts[1] : null };
+  });
+}
+async function fileLog(name, rel) {
+  const dir = repoDir(name);
+  const r = await git(dir, ['log', '-n', '60', '--follow', '--format=%H%x1f%h%x1f%s%x1f%aI%x1e', '--', rel]);
+  return r.out.split('\x1e').map(s => s.trim()).filter(Boolean).map(s => { const [hash, short, subject, date] = s.split('\x1f'); return { hash, short, subject, time: Date.parse(date) }; });
+}
+async function moreCommits(name, skip) {
+  const dir = repoDir(name);
+  const r = await git(dir, ['log', '-n', '40', `--skip=${Number(skip) || 0}`, '--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1e']);
+  return r.out.split('\x1e').map(s => s.trim()).filter(Boolean).map(s => { const [hash, short, subject, author, date] = s.split('\x1f'); return { hash, short, subject, author, time: Date.parse(date) }; });
+}
+// Put a file back to how it was in an older commit (time machine).
+async function restoreFile(name, rev, rel) {
+  const dir = repoDir(name);
+  const target = safePath(path.join(dir, rel));
+  const r = await git(dir, ['show', `${rev}:${rel}`], { buffer: true });
+  if (!r.ok) return { ok: false, error: 'That file did not exist in that version' };
+  await fsp.mkdir(path.dirname(target), { recursive: true });
+  await fsp.writeFile(target, r.out);
+  const short = (await git(dir, ['rev-parse', '--short', rev])).out.trim();
+  appendLog(`[${name}] restored ${rel} from ${short}`);
+  rescanOne(name);
+  return { ok: true };
+}
+async function discardFile(name, rel, untracked) {
+  const dir = repoDir(name);
+  const target = safePath(path.join(dir, rel));
+  if (untracked) { await shell.trashItem(target); }
+  else { const r = await git(dir, ['checkout', 'HEAD', '--', rel]); if (!r.ok) return { ok: false, error: r.err.trim() }; }
+  rescanOne(name);
+  return { ok: true };
+}
+
+// ================================================================ search
+const WALK_SKIP = new Set(['.git', 'node_modules', 'Packages', 'ServerPackages', 'DevPackages']);
+async function walkFiles(root, cap = 20000) {
+  const out = [];
+  async function walk(dir) {
+    let ents; try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      if (out.length >= cap) return;
+      if (e.isDirectory()) { if (!WALK_SKIP.has(e.name)) await walk(path.join(dir, e.name)); }
+      else out.push(path.relative(root, path.join(dir, e.name)).replace(/\\/g, '/'));
+    }
+  }
+  await walk(root);
+  return out;
+}
+async function listAllFiles(name) {
+  const p = projects.get(name);
+  if (!p) return [];
+  if (p.gitType === 'repo') {
+    const r = await git(p.dir, ['ls-files', '-co', '--exclude-standard', '-z']);
+    if (r.ok) return r.out.split('\0').filter(Boolean).slice(0, 50000);
+  }
+  return walkFiles(p.dir);
+}
+async function searchText(name, query, opts = {}) {
+  const p = projects.get(name);
+  if (!p || !query) return { results: [] };
+  const results = [];
+  if (p.gitType === 'repo') {
+    const args = ['grep', '-n', '-I', '--untracked', '--no-color', '--full-name', '-e', query];
+    if (!opts.regex) args.splice(1, 0, '-F');
+    if (!opts.caseSensitive) args.splice(1, 0, '-i');
+    const r = await git(p.dir, args, { timeout: 30000 });
+    for (const line of r.out.split('\n')) {
+      const m = line.match(/^(.+?):(\d+):(.*)$/);
+      if (m) results.push({ path: m[1], line: +m[2], text: m[3].slice(0, 300) });
+      if (results.length >= 800) break;
+    }
+    return { results, truncated: results.length >= 800 };
+  }
+  const files = await walkFiles(p.dir, 8000);
+  let re;
+  try { re = new RegExp(opts.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), opts.caseSensitive ? '' : 'i'); } catch { return { results: [], error: 'Bad pattern' }; }
+  for (const f of files) {
+    if (results.length >= 800) break;
+    try {
+      const full = path.join(p.dir, f);
+      const st = await fsp.stat(full);
+      if (st.size > 1024 * 1024) continue;
+      const buf = await fsp.readFile(full);
+      if (buf.subarray(0, 4000).includes(0)) continue;
+      buf.toString('utf8').split('\n').forEach((t, i) => { if (results.length < 800 && re.test(t)) results.push({ path: f, line: i + 1, text: t.slice(0, 300) }); });
+    } catch { /* unreadable */ }
+  }
+  return { results, truncated: results.length >= 800 };
+}
+
+// ================================================================ Rojo
 let rojoProjects = new Map();
 const serves = new Map();
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const resolveRojo = dir => rokitTool('rojo-rbx', 'rojo', 'rojo.exe', pinnedTool(dir, 'rojo-rbx/rojo'));
 
-function cmpVer(a, b) {
-  const pa = a.split(/[.-]/).map(n => parseInt(n, 10) || 0), pb = b.split(/[.-]/).map(n => parseInt(n, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
-  return 0;
-}
-function installedRojo() {
-  try { return fs.readdirSync(ROJO_STORE).filter(v => fs.existsSync(path.join(ROJO_STORE, v, 'rojo.exe'))).sort(cmpVer); }
-  catch { return []; }
-}
-function pinnedRojo(dir) {
-  for (const f of ['rokit.toml', 'aftman.toml', 'foreman.toml']) {
-    let t; try { t = fs.readFileSync(path.join(dir, f), 'utf8'); } catch { continue; }
-    const m = t.match(/rojo-rbx\/rojo@([\d.]+)/i) || t.match(/rojo\s*=\s*\{[^}]*version\s*=\s*"[=^~]?([\d.]+)"/i);
-    if (m) return m[1];
-  }
-  return null;
-}
-function resolveRojo(dir) {
-  const vers = installedRojo();
-  const pinned = pinnedRojo(dir);
-  if (!vers.length) return { exe: null, pinned };
-  const version = pinned && vers.includes(pinned) ? pinned : vers[vers.length - 1];
-  return {
-    exe: path.join(ROJO_STORE, version, 'rojo.exe'), version, pinned,
-    note: pinned && pinned !== version ? `wants ${pinned}, not installed` : null,
-  };
-}
 async function refreshRojoProjects() {
   let dirs = [];
   try { dirs = await listProjectDirs(); } catch { return; }
@@ -306,15 +567,15 @@ async function refreshRojoProjects() {
     files.sort((a, b) => (a === 'default.project.json' ? -1 : b === 'default.project.json' ? 1 : a.localeCompare(b)));
     for (const f of files) {
       const filePath = path.join(d.dir, f);
-      let port = DEFAULT_ROJO_PORT, explicit = false, parseError = null;
+      let port = settings.rojoBasePort || 34872, explicit = false, parseError = null, ids = {};
       try {
         const txt = (await fsp.readFile(filePath, 'utf8')).replace(/^\uFEFF/, '');
         const m = txt.match(/"servePort"\s*:\s*(\d+)/);
-        if (m) { port = +m[1]; explicit = true; }
-        try { JSON.parse(txt); } catch { parseError = 'Project file is not valid JSON'; }
+        if (m) { port = +m[1]; explicit = true; } else port = 34872;
+        try { const j = JSON.parse(txt); ids = { servePlaceIds: j.servePlaceIds, placeId: j.placeId, gameId: j.gameId, name: j.name }; } catch { parseError = 'Project file is not valid JSON'; }
       } catch (e) { parseError = e.message; }
       const r = resolveRojo(d.dir);
-      next.set(`${d.name}/${f}`, { key: `${d.name}/${f}`, name: d.name, dir: d.dir, file: f, filePath, port, explicit, parseError, rojo: { version: r.version || null, note: r.note || null, missing: !r.exe } });
+      next.set(`${d.name}/${f}`, { key: `${d.name}/${f}`, name: d.name, dir: d.dir, file: f, filePath, port, explicit, parseError, ids, rojo: { version: r.version || null, note: r.note || null, missing: !r.exe } });
     }
   }
   rojoProjects = next;
@@ -322,7 +583,7 @@ async function refreshRojoProjects() {
 }
 function getServe(key) {
   let s = serves.get(key);
-  if (!s) { s = { key, status: 'stopped', proc: null, logs: [], restarts: 0, backoff: 0, timer: null, wantRunning: false, lastError: null, retryAt: null, startedAt: null, port: null, failNotified: false }; serves.set(key, s); }
+  if (!s) { s = { key, status: 'stopped', proc: null, logs: [], restarts: 0, backoff: 0, timer: null, wantRunning: false, lastError: null, retryAt: null, startedAt: null, port: null, failNotified: false, runningSince: null }; serves.set(key, s); }
   return s;
 }
 const servePublic = s => ({ status: s.status, port: s.port, startedAt: s.startedAt, restarts: s.restarts, lastError: s.lastError, retryAt: s.retryAt, version: s.version || null, running: !!s.proc });
@@ -335,10 +596,9 @@ function pushLog(s, line) {
   send('rojo:log', { key: s.key, line: stamped });
 }
 const projLabel = key => key.endsWith('/default.project.json') ? key.split('/')[0] : key;
-
 function portFreeOn(port, host) {
   return new Promise(resolve => {
-    const srv = net.createServer();
+    const srv = netMod.createServer();
     srv.once('error', err => resolve(!(err.code === 'EADDRINUSE' || err.code === 'EACCES')));
     srv.once('listening', () => srv.close(() => resolve(true)));
     srv.listen(port, host);
@@ -351,7 +611,13 @@ function setServing(key, on) {
   if (!on && has) settings.serving = settings.serving.filter(k => k !== key);
   if (on !== has) saveSettings();
 }
-
+function endServeRecord(s) {
+  if (!s.runningSince) return;
+  settings.serveHistory.push({ key: s.key, port: s.port, from: s.runningSince, to: Date.now() });
+  if (settings.serveHistory.length > 400) settings.serveHistory.splice(0, settings.serveHistory.length - 400);
+  s.runningSince = null;
+  saveSettings();
+}
 async function startServe(key, auto = false) {
   const proj = rojoProjects.get(key);
   const s = getServe(key);
@@ -368,7 +634,7 @@ async function startServe(key, auto = false) {
   if (!(await portFree(port))) return failStart(s, `Port ${port} is in use by another program`, true);
   const r = resolveRojo(proj.dir);
   if (!r.exe) return failStart(s, 'Rojo is not installed in Rokit (run: rokit add rojo-rbx/rojo)', false);
-  if (s.proc) return { ok: true }; // started while we were checking the port
+  if (s.proc) return { ok: true };
   s.port = port; s.version = r.version; s.lastError = null; s.retryAt = null; s.status = 'starting'; s.startedAt = Date.now();
   pushLog(s, `Starting Rojo ${r.version} on port ${port}${r.note ? ` (${r.note})` : ''}`);
   let child;
@@ -380,7 +646,7 @@ async function startServe(key, auto = false) {
       const line = raw.replace(ANSI, '').trimEnd();
       if (!line.trim()) continue;
       pushLog(s, line);
-      if (/listening/i.test(line) && s.status === 'starting') { s.status = 'running'; s.backoff = 0; s.failNotified = false; emitServe(key); }
+      if (/listening/i.test(line) && s.status === 'starting') { s.status = 'running'; s.runningSince = Date.now(); s.backoff = 0; s.failNotified = false; emitServe(key); }
       if (/error|failed|panick|could not|couldn't/i.test(line)) s.lastErrLine = line.trim();
     }
   };
@@ -397,6 +663,7 @@ function onServeExit(key, child, code) {
   const s = getServe(key);
   if (s.proc !== child) return;
   s.proc = null;
+  endServeRecord(s);
   if (quitting) return;
   const wasRunning = s.status === 'running';
   const ranFor = Date.now() - (s.startedAt || Date.now());
@@ -413,29 +680,27 @@ function failStart(s, reason, retryable, wasRunning = false) {
   s.startedAt = null;
   pushLog(s, `!! ${reason}`);
   if (retryable && settings.autoRestart && s.wantRunning) {
-    s.backoff = Math.min(60, s.backoff ? s.backoff * 2 : 2);
+    const max = Math.max(2, Number(settings.restartMaxDelay) || 60);
+    s.backoff = Math.min(max, s.backoff ? s.backoff * 2 : 2);
     s.status = 'restarting';
     s.retryAt = Date.now() + s.backoff * 1000;
     s.restarts++;
     s.timer = setTimeout(() => { s.timer = null; if (s.wantRunning && !s.proc) startServe(s.key, true); }, s.backoff * 1000);
     if (wasRunning || (s.restarts === 3 && !s.failNotified)) {
       s.failNotified = true;
-      notify(`Rojo ${wasRunning ? 'crashed' : 'keeps failing'}: ${projLabel(s.key)}`, `${reason}\nRetrying in ${s.backoff}s.`);
+      notify('rojo', `Rojo ${wasRunning ? 'crashed' : 'keeps failing'}: ${projLabel(s.key)}`, `${reason}\nRetrying in ${s.backoff}s.`);
     }
   } else {
-    s.status = 'error';
-    s.retryAt = null;
-    s.wantRunning = false;
+    s.status = 'error'; s.retryAt = null; s.wantRunning = false;
     setServing(s.key, false);
-    if (wasRunning) notify(`Rojo stopped: ${projLabel(s.key)}`, reason);
+    if (wasRunning) notify('rojo', `Rojo stopped: ${projLabel(s.key)}`, reason);
   }
   emitServe(s.key);
   return { ok: false, error: reason };
 }
 function stopServe(key) {
   const s = getServe(key);
-  s.wantRunning = false;
-  s.restartNow = false;
+  s.wantRunning = false; s.restartNow = false;
   setServing(key, false);
   if (s.timer) { clearTimeout(s.timer); s.timer = null; }
   s.retryAt = null;
@@ -449,7 +714,6 @@ function restartServe(key) {
   return startServe(key);
 }
 function stopAll() { for (const s of serves.values()) if (s.proc || s.timer) stopServe(s.key); return { ok: true }; }
-
 function writePort(file, port) {
   let txt = fs.readFileSync(file, 'utf8');
   const bom = txt.startsWith('\uFEFF');
@@ -457,7 +721,7 @@ function writePort(file, port) {
   if (/"servePort"\s*:\s*\d+/.test(txt)) txt = txt.replace(/("servePort"\s*:\s*)\d+/, `$1${port}`);
   else if (/^\s*\{(\r?\n)([ \t]*)/.test(txt)) txt = txt.replace(/^(\s*)\{(\r?\n)([ \t]*)/, (_m, lead, nl, ind) => `${lead}{${nl}${ind}"servePort": ${port},${nl}${ind}`);
   else txt = txt.replace(/^(\s*)\{/, `$1{ "servePort": ${port},`);
-  JSON.parse(txt); // never write a broken file
+  JSON.parse(txt);
   fs.writeFileSync(file, (bom ? '\uFEFF' : '') + txt);
 }
 async function setPort(key, port) {
@@ -468,8 +732,8 @@ async function setPort(key, port) {
   if (proj.port === port && proj.explicit) return { ok: true };
   try { writePort(proj.filePath, port); } catch (e) { return { ok: false, error: `Could not update ${proj.file}: ${e.message}` }; }
   proj.port = port; proj.explicit = true;
-  const s = getServe(key);
-  if (s.proc) restartServe(key);
+  settings.portsChangedAt = Date.now(); saveSettings();
+  if (getServe(key).proc) restartServe(key);
   send('rojo:projects', rojoList());
   return { ok: true };
 }
@@ -479,7 +743,7 @@ async function fixClashes() {
   for (const p of list) { if (!byPort.has(p.port)) byPort.set(p.port, []); byPort.get(p.port).push(p); }
   const used = new Set(list.map(p => p.port));
   const changes = [];
-  let next = DEFAULT_ROJO_PORT;
+  let next = Number(settings.rojoBasePort) || 34872;
   for (const [port, group] of byPort) {
     if (group.length < 2) continue;
     group.sort((a, b) => (getServe(b.key).proc ? 1 : 0) - (getServe(a.key).proc ? 1 : 0));
@@ -492,8 +756,531 @@ async function fixClashes() {
   }
   return { ok: true, changes };
 }
+async function buildPlace(key) {
+  const proj = rojoProjects.get(key);
+  if (!proj) return { ok: false, error: 'Project not found' };
+  const r = resolveRojo(proj.dir);
+  if (!r.exe) return { ok: false, error: 'Rojo is not installed in Rokit' };
+  const outDir = path.join(app.getPath('userData'), 'builds');
+  await fsp.mkdir(outDir, { recursive: true });
+  const out = path.join(outDir, `${proj.name.replace(/[^\w.-]+/g, '_')}-${proj.file.replace(/\.project\.json$/i, '')}.rbxl`);
+  const res = await run(r.exe, ['build', proj.file, '-o', out], { cwd: proj.dir, timeout: 300000 });
+  if (!res.ok) return { ok: false, error: (res.err || res.out).replace(ANSI, '').trim().split('\n').slice(-2).join(' ') };
+  const err = await shell.openPath(out);
+  return { ok: !err, error: err || null, path: out };
+}
+async function wallyInstall(name) {
+  const dir = repoDir(name);
+  const w = rokitTool('upliftgames', 'wally', 'wally.exe', pinnedTool(dir, 'UpliftGames/wally'));
+  if (!w.exe) return { ok: false, error: 'Wally is not installed in Rokit' };
+  const r = await run(w.exe, ['install'], { cwd: dir, timeout: 600000 });
+  const out = (r.out + '\n' + r.err).replace(ANSI, '').trim();
+  rescanOne(name);
+  return r.ok ? { ok: true, output: out } : { ok: false, error: out.split('\n').slice(-3).join(' ') || 'Wally failed' };
+}
 
-// ---------------------------------------------------------------- files
+// ================================================================ Studio places: detect, icons, open
+const ICONS_FILE = path.join(app.getPath('userData'), 'icons.json');
+let icons = {};
+try { icons = JSON.parse(fs.readFileSync(ICONS_FILE, 'utf8')); } catch { /* none yet */ }
+const saveIcons = () => fs.writeFile(ICONS_FILE, JSON.stringify(icons), () => {});
+const logCache = new Map(); // file -> { mtime, placeId, universeId, hits: Map(port -> lastTime) }
+
+async function fetchJson(url) {
+  const r = await net.fetch(url, { headers: { 'User-Agent': 'ProjectHub/1.0', Accept: 'application/json' } });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+async function parseStudioLog(file) {
+  const st = await fsp.stat(file);
+  const c = logCache.get(file);
+  if (c && c.mtime === st.mtimeMs) return c;
+  const text = await fsp.readFile(file, 'utf8');
+  let placeId = 0, universeId = 0, m;
+  const pr = /placeid: (\d+)/gi; while ((m = pr.exec(text))) if (m[1] !== '0') placeId = m[1];
+  const ur = /universeid: (\d+)/gi; while ((m = ur.exec(text))) if (m[1] !== '0') universeId = m[1];
+  const first = (text.match(/placeid: (\d+)/i) || [])[1] || null;
+  const hits = new Map();
+  const hr = /^(\d{4}-\d\d-\d\dT[\d:.]+Z).*?(?:localhost|127\.0\.0\.1):(\d{2,5})\/api\//gm;
+  while ((m = hr.exec(text))) { const t = Date.parse(m[1]); const port = +m[2]; if (!hits.has(port) || hits.get(port) < t) hits.set(port, t); }
+  const fm = path.basename(file).match(/_(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z_Studio_/);
+  const started = fm ? Date.parse(`${fm[1]}-${fm[2]}-${fm[3]}T${fm[4]}:${fm[5]}:${fm[6]}Z`) : st.birthtimeMs;
+  const res = { mtime: st.mtimeMs, placeId, universeId, hits, firstPlaceId: first, started };
+  logCache.set(file, res);
+  return res;
+}
+function linkProject(name, data) {
+  const links = settings.placeLinks;
+  const cur = links[name];
+  if (cur && cur.manual) return false;
+  if (settings.placeUnlinked[name] === String(data.placeId)) return false;
+  if (cur && cur.at >= data.at) return false;
+  if (cur && String(cur.placeId) === String(data.placeId)) { links[name] = { ...cur, at: data.at, source: data.source, universeId: data.universeId || cur.universeId }; return true; }
+  links[name] = { placeId: String(data.placeId), universeId: data.universeId ? String(data.universeId) : null, at: data.at, source: data.source };
+  return true;
+}
+// ---- Rojo Studio plugin settings: which place last connected to which Rojo project/port
+function studioSettingsFiles() {
+  let dirs = [];
+  try { dirs = fs.readdirSync(ROBLOX_DIR).filter(d => /^\d+$/.test(d)); } catch { return []; }
+  return dirs.map(d => path.join(ROBLOX_DIR, d, 'InstalledPlugins', '0', 'settings.json')).filter(f => fs.existsSync(f));
+}
+function readPriorEndpoints() {
+  const out = [];
+  for (const f of studioSettingsFiles()) {
+    try {
+      const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+      for (const [placeId, ep] of Object.entries(j.Rojo_priorEndpoints || {})) {
+        if (!/^\d+$/.test(placeId) || placeId === '0') continue;
+        out.push({ placeId, port: Number(ep.port) || 34872, host: ep.host || 'localhost', projectName: ep.projectName, time: (Number(ep.timestamp) || 0) * 1000 });
+      }
+    } catch { /* Studio mid-write */ }
+  }
+  return out;
+}
+// Tell the Rojo plugin "this place connects to this port" and turn on its auto-reconnect,
+// so opening the place in Studio connects Rojo by itself.
+function writePriorEndpoint(placeId, port, projectName) {
+  let wrote = 0;
+  for (const f of studioSettingsFiles()) {
+    try {
+      const raw = fs.readFileSync(f, 'utf8');
+      const j = JSON.parse(raw);
+      const bak = f + '.projecthub-backup';
+      if (!fs.existsSync(bak)) fs.writeFileSync(bak, raw);
+      j.Rojo_priorEndpoints = j.Rojo_priorEndpoints || {};
+      j.Rojo_priorEndpoints[String(placeId)] = { host: 'localhost', port: String(port), projectName: projectName || '', timestamp: Math.floor(Date.now() / 1000) };
+      j.Rojo_autoReconnect = true;
+      fs.writeFileSync(f, JSON.stringify(j));
+      wrote++;
+    } catch (e) { console.error('priorEndpoints', f, e.message); }
+  }
+  return wrote;
+}
+const servedAt = (key, port, t) => settings.serveHistory.some(h => h.key === key && h.port === port && h.from - 60000 <= t && t <= h.to + 60000)
+  || [...serves.values()].some(s => s.key === key && s.proc && s.port === port && s.runningSince && s.runningSince - 60000 <= t);
+function fileMtime(f) { try { return fs.statSync(f).mtimeMs; } catch { return Infinity; } }
+
+async function detectPlaces() {
+  let changed = false;
+  // 0. The Rojo plugin's own record: place X last connected to project "name" on port P. Trusted when exactly one
+  //    project has that name+port and it was either serving then (we saw it) or its project file hasn't changed since.
+  for (const ep of readPriorEndpoints()) {
+    const cands = [...rojoProjects.values()].filter(r => (r.ids && r.ids.name) === ep.projectName && r.port === ep.port);
+    if (cands.length !== 1) continue;
+    const c = cands[0];
+    if (servedAt(c.key, ep.port, ep.time) || fileMtime(c.filePath) < ep.time) changed = linkProject(c.name, { placeId: ep.placeId, at: ep.time, source: 'Rojo plugin' }) || changed;
+  }
+  // 1. IDs written in the Rojo project file are certain.
+  for (const p of rojoProjects.values()) {
+    const ids = p.ids || {};
+    const pid = Array.isArray(ids.servePlaceIds) && ids.servePlaceIds.length === 1 ? ids.servePlaceIds[0] : ids.placeId;
+    if (pid) { let at = 0; try { at = fs.statSync(p.filePath).mtimeMs; } catch { /* gone */ } changed = linkProject(p.name, { placeId: pid, universeId: ids.gameId, at, source: 'project file' }) || changed; }
+  }
+  // 2. Studio logs: a published place that talked to a Rojo port. Only trusted when we know which project owned
+  //    that port at that moment: we were serving it then, or no project file has changed since (ports unchanged).
+  const lastPortChange = Math.max(settings.portsChangedAt || 0, ...[...rojoProjects.values()].map(r => { try { return fs.statSync(r.filePath).mtimeMs; } catch { return 0; } }));
+  let files = [];
+  try { files = (await fsp.readdir(STUDIO_LOGS)).filter(f => /_Studio_.*\.log$/i.test(f)).map(f => path.join(STUDIO_LOGS, f)); } catch { /* no Studio */ }
+  for (const f of files) {
+    let info; try { info = await parseStudioLog(f); } catch { continue; }
+    if (!info.placeId || !info.hits.size) continue;
+    for (const [port, t] of info.hits) {
+      const served = new Set(settings.serveHistory.filter(h => h.port === port && h.from - 60000 <= t && t <= h.to + 60000).map(h => h.key.split('/')[0]));
+      for (const s of serves.values()) if (s.proc && s.port === port && s.runningSince && s.runningSince - 60000 <= t) served.add(s.key.split('/')[0]);
+      let names = [...served];
+      if (!names.length && t > lastPortChange) names = [...new Set([...rojoProjects.values()].filter(r => r.port === port).map(r => r.name))];
+      if (names.length === 1) changed = linkProject(names[0], { placeId: info.placeId, universeId: info.universeId, at: t, source: 'Studio' }) || changed;
+    }
+  }
+  if (changed) saveSettings();
+  await fillPlaceInfo();
+  send('places:update', publicLinks());
+}
+async function fillPlaceInfo() {
+  const links = Object.entries(settings.placeLinks);
+  let dirty = false;
+  for (const [, l] of links) {
+    if (!l.universeId) {
+      try { const j = await fetchJson(`https://apis.roblox.com/universes/v1/places/${l.placeId}/universe`); if (j.universeId) { l.universeId = String(j.universeId); dirty = true; } } catch { /* offline */ }
+    }
+  }
+  const need = [...new Set(links.map(([, l]) => l.universeId).filter(u => u && (!icons[u] || Date.now() - icons[u].at > 24 * 3600 * 1000)))];
+  for (let i = 0; i < need.length; i += 50) {
+    const batch = need.slice(i, i + 50);
+    try {
+      const [thumbs, games] = await Promise.all([
+        fetchJson(`https://thumbnails.roblox.com/v1/games/icons?universeIds=${batch.join(',')}&returnPolicy=PlaceHolder&size=150x150&format=Png&isCircular=false`),
+        fetchJson(`https://games.roblox.com/v1/games?universeIds=${batch.join(',')}`).catch(() => ({ data: [] })),
+      ]);
+      const names = new Map((games.data || []).map(g => [String(g.id), g.name]));
+      for (const t of thumbs.data || []) {
+        const u = String(t.targetId);
+        if (t.state !== 'Completed' || !t.imageUrl) { if (names.has(u)) icons[u] = { ...(icons[u] || {}), name: names.get(u), at: icons[u] ? icons[u].at : 0 }; continue; }
+        const img = await net.fetch(t.imageUrl);
+        if (!img.ok) continue;
+        const buf = Buffer.from(await img.arrayBuffer());
+        icons[u] = { dataUrl: `data:${img.headers.get('content-type') || 'image/png'};base64,${buf.toString('base64')}`, name: names.get(u) || (icons[u] && icons[u].name) || null, at: Date.now() };
+        dirty = true;
+      }
+    } catch (e) { console.error('icons', e.message); }
+  }
+  if (dirty) { saveIcons(); saveSettings(); }
+}
+function publicLinks() {
+  const out = {};
+  for (const [name, l] of Object.entries(settings.placeLinks)) {
+    const ic = l.universeId ? icons[l.universeId] : null;
+    out[name] = { ...l, icon: ic && ic.dataUrl || null, gameName: ic && ic.name || null };
+  }
+  return out;
+}
+async function linkPlace(name, input) {
+  const m = String(input || '').match(/(\d{5,})/);
+  if (!m) return { ok: false, error: 'Paste a place ID or a roblox.com/games/… link' };
+  delete settings.placeUnlinked[name];
+  settings.placeLinks[name] = { placeId: m[1], universeId: null, at: Date.now(), source: 'manual', manual: true };
+  saveSettings();
+  await fillPlaceInfo();
+  send('places:update', publicLinks());
+  return { ok: true };
+}
+function unlinkPlace(name) {
+  const l = settings.placeLinks[name];
+  if (l) settings.placeUnlinked[name] = String(l.placeId);
+  delete settings.placeLinks[name];
+  saveSettings();
+  send('places:update', publicLinks());
+  return { ok: true };
+}
+async function openPlace(name) {
+  const l = settings.placeLinks[name];
+  if (!l) return { ok: false, error: 'No place is linked to this project' };
+  if (!l.universeId) await fillPlaceInfo();
+  if (!l.universeId) return { ok: false, error: 'Could not look up this place on Roblox (are you online?)' };
+  // The same launch link the Creator Dashboard's "Edit in Studio" button uses.
+  await shell.openExternal(`roblox-studio:1+task:EditPlace+placeId:${l.placeId}+universeId:${l.universeId}`);
+  return { ok: true };
+}
+
+// ================================================================ one click: serve Rojo + open the place + connect
+async function waitForServe(key, ms = 15000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { const s = getServe(key); if (s.status === 'running') return true; if (s.status === 'error') return false; await new Promise(r => setTimeout(r, 250)); }
+  return getServe(key).status === 'running';
+}
+async function openAndConnect(name) {
+  const rojos = [...rojoProjects.values()].filter(r => r.name === name);
+  const r = rojos.find(x => x.file === 'default.project.json') || rojos[0];
+  const link = settings.placeLinks[name];
+  const p = projects.get(name);
+  const localPlace = p && p.places && p.places[0];
+  if (!r) {
+    if (link) return openPlace(name);
+    if (localPlace) { const err = await shell.openPath(localPlace.path); return { ok: !err, error: err || null, mode: 'file' }; }
+    return { ok: false, error: 'This project has no Rojo project file and no place to open' };
+  }
+  const st = await startServe(r.key);
+  if (st && st.ok === false) return st;
+  if (!(await waitForServe(r.key))) return { ok: false, error: getServe(r.key).lastError || 'Rojo did not start' };
+  const port = getServe(r.key).port;
+  const projectName = (r.ids && r.ids.name) || name;
+  if (link) {
+    const n = writePriorEndpoint(link.placeId, port, projectName);
+    const res = await openPlace(name);
+    return { ...res, mode: n ? 'auto' : 'manual', port };
+  }
+  if (!localPlace) return { ok: false, error: 'No place to open yet. Link a published place or add a .rbxl file to the project.', port };
+  writePriorEndpoint('0', port, projectName); // unpublished places have PlaceId 0
+  // Remember we opened this unpublished place, so when you publish it we can link the new place automatically.
+  settings.pendingPublish = (settings.pendingPublish || []).filter(x => x.name !== name).concat({ name, port, projectName, at: Date.now() });
+  saveSettings();
+  const err = await shell.openPath(localPlace.path);
+  return { ok: !err, error: err || null, mode: 'maybe', port };
+}
+
+// Watches Studio's logs: (a) a local place we opened just got published -> link it and remember its Rojo port,
+// (b) Studio opened a linked published place -> make sure that project's Rojo is serving.
+const seenStudioLogs = new Set();
+let watchBusy = false;
+async function studioWatch() {
+  if (watchBusy) return;
+  watchBusy = true;
+  try {
+    let files = [];
+    try { files = (await fsp.readdir(STUDIO_LOGS)).filter(f => /_Studio_.*\.log$/i.test(f)); } catch { return; }
+    const now = Date.now();
+    settings.pendingPublish = (settings.pendingPublish || []).filter(p => now - p.at < 3 * 24 * 3600 * 1000);
+    let linked = false;
+    for (const f of files) {
+      const full = path.join(STUDIO_LOGS, f);
+      let st; try { st = await fsp.stat(full); } catch { continue; }
+      if (now - st.mtimeMs > 15 * 60000) continue; // only sessions active recently
+      let info; try { info = await parseStudioLog(full); } catch { continue; }
+      if (!info.placeId) continue;
+      // (a) opened as an unpublished file (place 0) and now has a real place id = you published it
+      if ((info.firstPlaceId === '0' || info.firstPlaceId === null)) {
+        for (const pp of [...settings.pendingPublish]) {
+          if (info.started < pp.at - 20000 || info.started > pp.at + 180000) continue;
+          delete settings.placeUnlinked[pp.name];
+          settings.placeLinks[pp.name] = { placeId: String(info.placeId), universeId: info.universeId ? String(info.universeId) : null, at: now, source: 'your publish' };
+          writePriorEndpoint(info.placeId, pp.port, pp.projectName);
+          settings.pendingPublish = settings.pendingPublish.filter(x => x !== pp);
+          linked = true;
+          notify('rojo', `${pp.name} is now linked to its published game`, 'Opening it from now on (here, the website or Studio) connects Rojo by itself.');
+        }
+      }
+      // (b) a linked place was just opened: start its Rojo if it isn't running
+      if (!seenStudioLogs.has(f)) {
+        seenStudioLogs.add(f);
+        if (now - info.started < 5 * 60000) {
+          const name = Object.keys(settings.placeLinks).find(n => String(settings.placeLinks[n].placeId) === String(info.placeId));
+          const r = name && ([...rojoProjects.values()].find(x => x.name === name && x.file === 'default.project.json') || [...rojoProjects.values()].find(x => x.name === name));
+          if (r && !getServe(r.key).proc) startServe(r.key, true);
+        }
+      }
+    }
+    if (linked) { saveSettings(); await fillPlaceInfo(); send('places:update', publicLinks()); }
+  } finally { watchBusy = false; }
+}
+
+// ================================================================ setup (works on any PC)
+const scriptVersion = f => { try { const m = fs.readFileSync(f, 'utf8').match(/AutoSync-Version:\s*(\d+)/); return m ? +m[1] : 0; } catch { return -1; } };
+function findGh() {
+  const cands = [path.join(process.env.ProgramFiles || 'C:\\Program Files', 'GitHub CLI', 'gh.exe'), path.join(LOCALAPPDATA, 'Programs', 'GitHub CLI', 'gh.exe')];
+  return cands.find(c => fs.existsSync(c)) || 'gh';
+}
+function taskXml(args, triggers) {
+  const user = `${process.env.USERDOMAIN}\\${process.env.USERNAME}`;
+  const x = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>AutoSync for your Roblox projects (managed by Project Hub)</Description></RegistrationInfo>
+  <Triggers>${triggers.replace(/__USER__/g, x(user))}</Triggers>
+  <Principals><Principal id="Author"><UserId>${x(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT20M</ExecutionTimeLimit><Priority>7</Priority></Settings>
+  <Actions Context="Author"><Exec><Command>C:\\Windows\\System32\\conhost.exe</Command><Arguments>--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${x(SCRIPT)}" ${args}</Arguments></Exec></Actions>
+</Task>`;
+}
+async function registerTasks() {
+  const n = Math.min(1440, Math.max(5, Number(config.intervalMinutes) || 30));
+  const start = new Date(Date.now() + n * 60000).toISOString().slice(0, 19);
+  const main = `${config.runAtLogon ? '<LogonTrigger><Enabled>true</Enabled><UserId>__USER__</UserId><Delay>PT1M</Delay></LogonTrigger>' : ''}<TimeTrigger><Enabled>true</Enabled><StartBoundary>${start}</StartBoundary><Repetition><Interval>PT${n}M</Interval></Repetition></TimeTrigger>`;
+  const shut = `<EventTrigger><Enabled>${config.shutdownSync ? 'true' : 'false'}</Enabled><Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='User32'] and EventID=1074]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription></EventTrigger>`;
+  const dir = path.join(app.getPath('userData'), 'tasks');
+  fs.mkdirSync(dir, { recursive: true });
+  const f1 = path.join(dir, 'autosync.xml'), f2 = path.join(dir, 'autosync-shutdown.xml');
+  fs.writeFileSync(f1, '\ufeff' + taskXml('', main), 'utf16le');
+  fs.writeFileSync(f2, '\ufeff' + taskXml('-Shutdown', shut), 'utf16le');
+  const r = await psRun(`Register-ScheduledTask -TaskName 'AutoSync' -Xml (Get-Content -Raw -Encoding Unicode ${psq(f1)}) -Force | Out-Null; Register-ScheduledTask -TaskName 'AutoSync Shutdown' -Xml (Get-Content -Raw -Encoding Unicode ${psq(f2)}) -Force | Out-Null`);
+  if (!r.ok) console.error('registerTasks', r.err);
+  return r.ok;
+}
+// Install/upgrade the AutoSync script and its scheduled tasks if this PC doesn't have them yet.
+async function ensureAutoSync() {
+  try {
+    fs.mkdirSync(AUTOSYNC_DIR, { recursive: true });
+    const bundled = path.join(RES_DIR, 'autosync.ps1');
+    if (fs.existsSync(bundled) && scriptVersion(bundled) > scriptVersion(SCRIPT)) fs.copyFileSync(bundled, SCRIPT);
+    if (!fs.existsSync(CONFIG_FILE)) writeConfig();
+    if (!fs.existsSync(config.projectsDir)) fs.mkdirSync(config.projectsDir, { recursive: true });
+    const r = await psRun("if(Get-ScheduledTask -TaskName 'AutoSync' -ErrorAction SilentlyContinue){'yes'}else{'no'}");
+    if (r.out.trim() === 'no') await registerTasks();
+  } catch (e) { console.error('ensureAutoSync', e); }
+}
+async function ghUser() {
+  const r = await run(findGh(), ['api', 'user', '--jq', '.login'], { timeout: 15000 });
+  return r.ok ? r.out.trim() : null;
+}
+async function setupStatus() {
+  const [gitV, ghV, user, tasks] = await Promise.all([
+    run('git', ['--version'], { timeout: 10000 }),
+    run(findGh(), ['--version'], { timeout: 10000 }),
+    ghUser(),
+    psRun("@('AutoSync','AutoSync Shutdown') | % { if(Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue){1}else{0} }"),
+  ]);
+  const rojo = rokitTool('rojo-rbx', 'rojo', 'rojo.exe', null);
+  const studio = fs.existsSync(path.join(ROBLOX_DIR, 'Versions')) || fs.existsSync(path.join(ROBLOX_DIR, 'RobloxStudio'));
+  const rojoPlugin = fs.existsSync(path.join(ROBLOX_DIR, 'Plugins', 'RojoManagedPlugin.rbxm'));
+  return {
+    git: gitV.ok ? gitV.out.trim().replace('git version ', '') : null,
+    gh: ghV.ok ? (ghV.out.match(/gh version ([\d.]+)/) || [])[1] || 'yes' : null,
+    ghUser: user,
+    rokit: fs.existsSync(path.join(HOME, '.rokit')),
+    rojo: rojo.version || null,
+    rojoPlugin, studio,
+    autosync: fs.existsSync(SCRIPT) && tasks.out.trim().split(/\s+/).every(x => x === '1'),
+    projectsDir: fs.existsSync(config.projectsDir) ? config.projectsDir : null,
+  };
+}
+function launchVisible(file, args) {
+  // Opens a normal console window the user can see and type into (for logins and installs).
+  return psRun(`Start-Process -FilePath ${psq(file)} -ArgumentList ${args.map(psq).join(',')}`);
+}
+async function setupAction(kind) {
+  if (kind === 'gh-login') return launchVisible(findGh(), ['auth', 'login', '--hostname', 'github.com', '--git-protocol', 'https', '--web']).then(r => ({ ok: r.ok }));
+  if (kind === 'install-gh') return launchVisible('winget', ['install', '--id', 'GitHub.cli', '-e', '--source', 'winget']).then(r => ({ ok: r.ok }));
+  if (kind === 'install-git') return launchVisible('winget', ['install', '--id', 'Git.Git', '-e', '--source', 'winget']).then(r => ({ ok: r.ok }));
+  if (kind === 'install-rojo-plugin') {
+    const r = rokitTool('rojo-rbx', 'rojo', 'rojo.exe', null);
+    if (!r.exe) return { ok: false, error: 'Install Rojo first' };
+    const res = await run(r.exe, ['plugin', 'install'], { timeout: 60000 });
+    return res.ok ? { ok: true } : { ok: false, error: res.err.trim() };
+  }
+  if (kind === 'install-rokit') { shell.openExternal('https://github.com/rojo-rbx/rokit#installation'); return { ok: true }; }
+  if (kind === 'install-rojo') {
+    const rk = path.join(HOME, '.rokit', 'bin', 'rokit.exe');
+    if (!fs.existsSync(rk)) return { ok: false, error: 'Install Rokit first' };
+    return launchVisible(rk, ['add', '--global', 'rojo-rbx/rojo']).then(r => ({ ok: r.ok }));
+  }
+  if (kind === 'autosync') { await ensureAutoSync(); await registerTasks(); refreshAutosync(); return { ok: true }; }
+  return { ok: false, error: 'Unknown setup step' };
+}
+
+// ================================================================ template places
+const TEMPLATES_DIR = path.join(app.getPath('userData'), 'templates');
+function listTemplates() {
+  try { return fs.readdirSync(TEMPLATES_DIR).filter(f => /\.rbxlx?$/i.test(f)).map(f => { const p = path.join(TEMPLATES_DIR, f); const st = fs.statSync(p); return { name: f.replace(/\.rbxlx?$/i, ''), file: f, path: p, size: st.size }; }); }
+  catch { return []; }
+}
+async function addTemplate(from) {
+  let src = from;
+  if (!src) {
+    const r = await dialog.showOpenDialog(win, { title: 'Choose a Roblox place to use as a template', filters: [{ name: 'Roblox places', extensions: ['rbxl', 'rbxlx'] }], properties: ['openFile'] });
+    if (r.canceled || !r.filePaths[0]) return { ok: false, cancelled: true };
+    src = r.filePaths[0];
+  }
+  fs.mkdirSync(TEMPLATES_DIR, { recursive: true });
+  fs.copyFileSync(src, path.join(TEMPLATES_DIR, path.basename(src)));
+  return { ok: true, templates: listTemplates() };
+}
+function removeTemplate(file) {
+  const p = path.join(TEMPLATES_DIR, path.basename(String(file)));
+  if (fs.existsSync(p)) fs.unlinkSync(p);
+  return { ok: true, templates: listTemplates() };
+}
+
+// ================================================================ new project wizard
+function blankProjectFiles(name, port) {
+  const rojo = rokitTool('rojo-rbx', 'rojo', 'rojo.exe', null);
+  return {
+    'default.project.json': JSON.stringify({ name, servePort: port, tree: {
+      $className: 'DataModel',
+      ReplicatedStorage: { Shared: { $path: 'src/shared' } },
+      ServerScriptService: { Server: { $path: 'src/server' } },
+      StarterPlayer: { StarterPlayerScripts: { Client: { $path: 'src/client' } } },
+    } }, null, 2) + '\n',
+    'src/server/init.server.luau': 'print("Hello from the server!")\n',
+    'src/client/init.client.luau': 'print("Hello from the client!")\n',
+    'src/shared/Hello.luau': 'local Hello = {}\n\nfunction Hello.greet(name: string): string\n\treturn `Hello, {name}!`\nend\n\nreturn Hello\n',
+    'rokit.toml': `[tools]\nrojo = "rojo-rbx/rojo@${rojo.version || '7.7.1'}"\n`,
+    '.gitignore': '*.rbxl.lock\n*.rbxlx.lock\nsourcemap.json\n/Packages\n/ServerPackages\n/DevPackages\n',
+    'README.md': `# ${name}\n\nMade with Project Hub. Serve with \`rojo serve\` (port ${port}).\n`,
+  };
+}
+async function freePortForNew() {
+  const used = new Set([...rojoProjects.values()].map(r => r.port));
+  let p = Number(settings.rojoBasePort) || 34872;
+  while (used.has(p) || !(await portFree(p))) p++;
+  return p;
+}
+async function createProject(opts) {
+  const progress = (step, state, detail) => send('create:progress', { step, state, detail });
+  const name = String(opts.name || '').trim();
+  const folder = name.replace(/[<>:"/\\|?*]+/g, '').replace(/\s+/g, ' ').trim();
+  const repoName = name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!folder || !repoName) return { ok: false, error: 'Give the project a name' };
+  const dir = path.join(PROJECTS_DIR, folder);
+  if (fs.existsSync(dir)) return { ok: false, error: `A folder called "${folder}" already exists` };
+  const port = await freePortForNew();
+  let current = 'code';
+  try {
+    // 1. Code
+    progress('code', 'run');
+    fs.mkdirSync(dir, { recursive: true });
+    const src = opts.source && projects.get(opts.source);
+    if (src) {
+      const files = (await listAllFiles(src.name)).filter(f => !/\.rbxlx?(\.lock)?$/i.test(f) && !/^\.git\//.test(f));
+      for (const f of files) {
+        const from = path.join(src.dir, f), to = path.join(dir, f);
+        try { if (fs.statSync(from).isFile()) { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(from, to); } } catch { /* vanished */ }
+      }
+      const pj = path.join(dir, 'default.project.json');
+      if (fs.existsSync(pj)) {
+        const j = JSON.parse(fs.readFileSync(pj, 'utf8').replace(/^\uFEFF/, ''));
+        const out = { name, servePort: port, ...j };
+        out.name = name; out.servePort = port;
+        delete out.servePlaceIds; delete out.placeId; delete out.gameId;
+        fs.writeFileSync(pj, JSON.stringify(out, null, 2) + '\n');
+      } else for (const [f, c] of Object.entries(blankProjectFiles(name, port))) if (f === 'default.project.json') fs.writeFileSync(pj, c);
+      const gi = path.join(dir, '.gitignore');
+      const cur = fs.existsSync(gi) ? fs.readFileSync(gi, 'utf8') : '';
+      if (!/rbxl\.lock/.test(cur)) fs.writeFileSync(gi, cur + (cur.endsWith('\n') || !cur ? '' : '\n') + '*.rbxl.lock\n*.rbxlx.lock\n');
+      progress('code', 'ok', `Copied ${files.length} files from ${src.name}`);
+    } else {
+      for (const [f, c] of Object.entries(blankProjectFiles(name, port))) { const to = path.join(dir, f); fs.mkdirSync(path.dirname(to), { recursive: true }); fs.writeFileSync(to, c); }
+      progress('code', 'ok', 'Blank Rojo project');
+    }
+    // 2. Place file
+    current = 'place';
+    progress('place', 'run');
+    let placePath = null;
+    let placeFrom = null;
+    if (opts.place && opts.place.startsWith('template:')) placeFrom = path.join(TEMPLATES_DIR, path.basename(opts.place.slice(9)));
+    else if (opts.place === 'source' && src && src.places && src.places[0]) placeFrom = src.places[0].path;
+    if (placeFrom && fs.existsSync(placeFrom)) {
+      placePath = path.join(dir, `${folder}${path.extname(placeFrom)}`);
+      fs.copyFileSync(placeFrom, placePath);
+      progress('place', 'ok', path.basename(placePath));
+    } else progress('place', 'skip', 'No place file');
+    // 3. Git (big templates can take a few minutes to add)
+    current = 'git';
+    progress('git', 'run', 'Adding files to version history…');
+    const LONG = { timeout: 15 * 60 * 1000 };
+    let g = await git(dir, ['init', '-b', 'main']);
+    if (!g.ok) throw new Error('git init failed: ' + g.err);
+    g = await git(dir, ['add', '-A'], LONG);
+    if (!g.ok) throw new Error('Adding files failed: ' + g.err.trim().split('\n').pop());
+    g = await git(dir, ['commit', '-q', '-m', `Start ${name} (made with Project Hub)`], LONG);
+    if (!g.ok) throw new Error('First commit failed: ' + g.err.trim().split('\n').pop());
+    progress('git', 'ok', 'First commit made');
+    // 4. GitHub
+    let repoUrl = null;
+    current = 'github';
+    if (opts.github && opts.github !== 'none') {
+      progress('github', 'run');
+      const r = await run(findGh(), ['repo', 'create', repoName, opts.github === 'public' ? '--public' : '--private', '--source', dir, '--remote', 'origin', '--push'], { timeout: 180000, cwd: dir });
+      if (!r.ok) progress('github', 'error', (r.err || r.out).trim().split('\n').pop());
+      else { repoUrl = (r.out.match(/https:\/\/github\.com\/\S+/) || [null])[0]; progress('github', 'ok', repoUrl || 'Repo created'); appendLog(`[${folder}] pushed new branch main`); }
+    } else progress('github', 'skip', 'No GitHub repo');
+    // 5. Packages
+    if (opts.wally && fs.existsSync(path.join(dir, 'wally.toml'))) {
+      progress('wally', 'run');
+      const w = rokitTool('upliftgames', 'wally', 'wally.exe', pinnedTool(dir, 'UpliftGames/wally'));
+      const r = w.exe ? await run(w.exe, ['install'], { cwd: dir, timeout: 600000 }) : { ok: false, err: 'Wally not installed' };
+      progress('wally', r.ok ? 'ok' : 'error', r.ok ? 'Packages installed' : (r.err || '').replace(ANSI, '').trim().split('\n').pop());
+    }
+    // 6. Show it everywhere, serve and open
+    projects.set(folder, await scanRepo({ name: folder, dir, gitType: 'repo' }));
+    send('project:update', projects.get(folder));
+    await refreshRojoProjects();
+    let opened = null;
+    current = 'studio';
+    if (opts.open) {
+      progress('studio', 'run');
+      const res = await openAndConnect(folder);
+      opened = res;
+      progress('studio', res.ok ? 'ok' : 'error', res.ok ? `Rojo serving on port ${res.port}` : res.error);
+    }
+    return { ok: true, name: folder, dir, port, repoUrl, opened };
+  } catch (e) {
+    progress(current, 'error', e.message);
+    progress('error', 'error', `${e.message}. The folder "${folder}" was left as it is, so you can delete it and try again.`);
+    return { ok: false, error: e.message, dir };
+  }
+}
+
+// ================================================================ files
 const IMG = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
 async function listDir(dir) {
   const d = safePath(dir);
@@ -509,7 +1296,7 @@ async function listDir(dir) {
   out.sort((a, b) => (b.isDir - a.isDir) || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
   return { dir: d, entries: out, truncated: ents.length > 5000 };
 }
-async function readPreview(file) {
+async function readFileForEdit(file) {
   const f = safePath(file);
   const st = await fsp.stat(f);
   const ext = path.extname(f).toLowerCase();
@@ -518,7 +1305,7 @@ async function readPreview(file) {
     if (st.size > 15 * 1024 * 1024) return { ...base, kind: 'toobig' };
     return { ...base, kind: 'image', dataUrl: `data:${IMG[ext]};base64,${(await fsp.readFile(f)).toString('base64')}` };
   }
-  if (st.size > 3 * 1024 * 1024) return { ...base, kind: 'toobig' };
+  if (st.size > 8 * 1024 * 1024) return { ...base, kind: 'toobig' };
   const buf = await fsp.readFile(f);
   if (buf.subarray(0, 8000).includes(0)) return { ...base, kind: 'binary' };
   const raw = buf.toString('utf8');
@@ -526,7 +1313,6 @@ async function readPreview(file) {
   const body = bom ? raw.slice(1) : raw;
   return { ...base, kind: 'text', text: body.replace(/\r\n/g, '\n'), eol: body.includes('\r\n') ? '\r\n' : '\n', bom };
 }
-// Save an edited text file. Refuses if the file changed on disk since it was opened (unless forced).
 async function writeText(file, text, expectedMtime, eol, bom) {
   const f = safePath(file);
   let st = null;
@@ -534,19 +1320,53 @@ async function writeText(file, text, expectedMtime, eol, bom) {
   if (st && st.isDirectory()) return { ok: false, error: 'That is a folder' };
   if (st && expectedMtime && Math.abs(st.mtimeMs - expectedMtime) > 1) return { ok: false, conflict: true, error: 'The file changed on disk since you opened it' };
   const out = (bom ? '\uFEFF' : '') + String(text).replace(/\r\n/g, '\n').replace(/\n/g, eol === '\r\n' ? '\r\n' : '\n');
+  await fsp.mkdir(path.dirname(f), { recursive: true });
   await fsp.writeFile(f, out, 'utf8');
   const st2 = await fsp.stat(f);
   return { ok: true, mtime: st2.mtimeMs, size: st2.size };
 }
+async function createEntry(dir, name, isDir) {
+  if (!name || /[<>:"|?*]/.test(name) || name.includes('..')) return { ok: false, error: 'That name is not allowed' };
+  const target = safePath(path.join(safePath(dir), name));
+  if (fs.existsSync(target)) return { ok: false, error: 'Something with that name already exists' };
+  if (isDir) await fsp.mkdir(target, { recursive: true });
+  else { await fsp.mkdir(path.dirname(target), { recursive: true }); await fsp.writeFile(target, ''); }
+  return { ok: true, path: target };
+}
+async function renameEntry(from, newName) {
+  const src = safePath(from);
+  if (!newName || /[\\/<>:"|?*]/.test(newName)) return { ok: false, error: 'That name is not allowed' };
+  const dest = safePath(path.join(path.dirname(src), newName));
+  if (fs.existsSync(dest)) return { ok: false, error: 'Something with that name already exists' };
+  await fsp.rename(src, dest);
+  return { ok: true, path: dest };
+}
+async function trashEntry(p) { await shell.trashItem(safePath(p)); return { ok: true }; }
 
-// ---------------------------------------------------------------- window / tray
+// ================================================================ open in other apps
+function openVSCode(p) {
+  const target = safePath(p);
+  const exe = [path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Microsoft VS Code', 'Code.exe'), 'C:\\Program Files\\Microsoft VS Code\\Code.exe'].find(x => fs.existsSync(x));
+  if (exe) spawn(exe, [target], { detached: true, stdio: 'ignore' }).unref();
+  else spawn('cmd.exe', ['/c', 'code', target], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  return { ok: true };
+}
+function openTerminal(p) {
+  const dir = safePath(p);
+  const wt = path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps', 'wt.exe');
+  if (fs.existsSync(wt)) spawn(wt, ['-d', dir], { detached: true, stdio: 'ignore' }).unref();
+  else spawn('cmd.exe', ['/c', 'start', 'powershell', '-NoExit'], { cwd: dir, detached: true, stdio: 'ignore' }).unref();
+  return { ok: true };
+}
+
+// ================================================================ window / tray
 function showWindow() {
   if (!win || win.isDestroyed()) createWindow(true);
   else { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
 }
 function createWindow(show) {
   win = new BrowserWindow({
-    width: 1320, height: 860, minWidth: 980, minHeight: 620, show: false,
+    width: 1440, height: 900, minWidth: 1040, minHeight: 640, show: false,
     backgroundColor: '#0c0e13', title: 'Project Hub', icon: ICON_PNG, autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
@@ -557,11 +1377,12 @@ function createWindow(show) {
   win.webContents.on('will-navigate', e => e.preventDefault());
   win.on('close', e => {
     if (quitting) return;
+    if (!settings.closeToTray) { quitApp(); return; }
     e.preventDefault();
     win.hide();
     if (!settings.trayHintShown) {
       settings.trayHintShown = true; saveSettings();
-      notify('Project Hub is still running', 'Rojo serves keep going in the background. Right-click the tray icon to quit.');
+      notify('app', 'Project Hub is still running', 'Rojo serves keep going in the background. Right-click the tray icon to quit.');
     }
   });
 }
@@ -578,7 +1399,11 @@ function updateTray() {
   tray.setToolTip(`Project Hub${running ? ` · ${running} Rojo serve${running > 1 ? 's' : ''}` : ''}${paused ? ' · AutoSync paused' : ''}`);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Open Project Hub', click: showWindow },
-    { label: 'Sync now', click: () => autosyncAction('run') },
+    { type: 'separator' },
+    { label: 'Sync all now', click: () => autosyncAction('run') },
+    { label: 'Commit all now', click: () => autosyncAction('commit') },
+    { label: 'Pull all now', click: () => autosyncAction('pull') },
+    { label: paused ? 'Resume AutoSync' : 'Pause AutoSync', click: () => autosyncAction(paused ? 'resume' : 'pause') },
     { type: 'separator' },
     { label: running ? `${running} Rojo serve${running > 1 ? 's' : ''} running` : 'No Rojo serves running', enabled: false },
     { label: 'Stop all serves', enabled: running > 0, click: stopAll },
@@ -588,38 +1413,84 @@ function updateTray() {
 }
 function quitApp() {
   quitting = true;
-  for (const s of serves.values()) { if (s.timer) clearTimeout(s.timer); if (s.proc) s.proc.kill(); }
+  for (const s of serves.values()) { if (s.timer) clearTimeout(s.timer); if (s.proc) { endServeRecord(s); s.proc.kill(); } }
+  clearTimeout(saveTimer);
+  try { fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2)); } catch { /* ignore */ }
   app.quit();
 }
 function ensureIcons() {
+  if (app.isPackaged) return; // icons ship inside the app
   fs.mkdirSync(ASSETS, { recursive: true });
   if (!fs.existsSync(ICON_PNG)) fs.writeFileSync(ICON_PNG, makeIconPng(256));
   if (!fs.existsSync(ICON_ICO)) fs.writeFileSync(ICON_ICO, makeIco([16, 24, 32, 48, 64, 256]));
 }
 function ensureShortcuts() {
-  if (settings.shortcutsCreated) return;
-  const opts = { target: process.execPath, args: `"${__dirname}"`, cwd: __dirname, icon: ICON_ICO, iconIndex: 0, appUserModelId: APP_ID, description: 'Git, AutoSync and Rojo dashboard for Roblox Projects' };
+  if (app.isPackaged) return; // the installer makes the shortcuts
+  const opts = { target: process.execPath, args: `"${__dirname}"`, cwd: __dirname, icon: ICON_ICO, iconIndex: 0, appUserModelId: APP_ID, description: 'Code editor, git, AutoSync and Rojo hub for Roblox projects' };
+  const startMenu = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Project Hub.lnk');
+  const desktop = path.join(app.getPath('desktop'), 'Project Hub.lnk');
   try {
-    shell.writeShortcutLink(path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Project Hub.lnk'), 'create', opts);
-    shell.writeShortcutLink(path.join(app.getPath('desktop'), 'Project Hub.lnk'), 'create', opts);
+    // Always keep the Start menu shortcut pointing at this copy of the app; only create the desktop one once.
+    shell.writeShortcutLink(startMenu, fs.existsSync(startMenu) ? 'replace' : 'create', opts);
+    if (!settings.shortcutsCreated) shell.writeShortcutLink(desktop, 'create', opts);
+    else if (fs.existsSync(desktop)) shell.writeShortcutLink(desktop, 'replace', opts);
     settings.shortcutsCreated = true; saveSettings();
   } catch (e) { console.error('shortcuts', e); }
 }
 function applyLoginItem() {
-  app.setLoginItemSettings({ openAtLogin: !!settings.startWithWindows, path: process.execPath, args: [__dirname, '--hidden'] });
+  const hidden = settings.startHidden ? ['--hidden'] : [];
+  app.setLoginItemSettings({ openAtLogin: !!settings.startWithWindows, path: process.execPath, args: app.isPackaged ? hidden : [__dirname, ...hidden] });
+  // Remove the start-up entry left by the old unpackaged build.
+  if (app.isPackaged) run('reg', ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'MangoDaDev.ProjectHub', '/f']);
+}
+function setSettings(patch) {
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (k === 'dismissed') { if (v && typeof v === 'object') settings.dismissed = v; continue; }
+    if (!(k in SETTING_DEFAULTS)) continue;
+    const d = SETTING_DEFAULTS[k];
+    if (typeof d === 'boolean') settings[k] = !!v;
+    else if (typeof d === 'number') { const n = Number(v); if (Number.isFinite(n)) settings[k] = n; }
+  }
+  settings.restartMaxDelay = Math.min(600, Math.max(2, settings.restartMaxDelay));
+  settings.scanIntervalMin = Math.min(60, Math.max(1, settings.scanIntervalMin));
+  settings.rojoBasePort = Math.min(65000, Math.max(1024, Math.round(settings.rojoBasePort)));
+  settings.editorFontSize = Math.min(28, Math.max(9, settings.editorFontSize));
+  settings.editorTabSize = Math.min(8, Math.max(1, Math.round(settings.editorTabSize)));
+  saveSettings();
+  if ('startWithWindows' in patch || 'startHidden' in patch) applyLoginItem();
+  if ('scanIntervalMin' in patch) scheduleScans();
+  if (patch.autoRestart === false) {
+    for (const s of serves.values()) if (s.timer) { clearTimeout(s.timer); s.timer = null; s.wantRunning = false; s.status = 'error'; s.retryAt = null; setServing(s.key, false); emitServe(s.key); }
+  }
+  return publicSettings();
 }
 
-// ---------------------------------------------------------------- IPC
+// ================================================================ IPC
 const handlers = {
   'app:init': () => ({
     projects: [...projects.values()], rojo: rojoList(), log: logEntries, autosync: autosyncState, scanning,
-    settings: publicSettings(),
-    paths: { projects: PROJECTS_DIR, autosync: AUTOSYNC_DIR, log: LOG_FILE, script: path.join(AUTOSYNC_DIR, 'autosync.ps1') },
+    settings: publicSettings(), config, places: publicLinks(),
+    paths: { projects: PROJECTS_DIR, autosync: AUTOSYNC_DIR, log: LOG_FILE, script: SCRIPT, config: CONFIG_FILE },
   }),
   'git:rescan': () => { scanAll(); return true; },
-  'autosync:run': () => autosyncAction('run'),
-  'autosync:pause': () => autosyncAction('pause'),
-  'autosync:resume': () => autosyncAction('resume'),
+  'autosync:action': kind => autosyncAction(kind),
+  'config:set': patch => setConfig(patch),
+  'settings:set': patch => setSettings(patch),
+  'project:sync': name => syncProject(name),
+  'project:commit': (name, msg, push) => commitProject(name, msg, push),
+  'project:push': name => pushProject(name),
+  'project:pull': name => pullProject(name),
+  'project:vscode': p => openVSCode(p),
+  'project:terminal': p => openTerminal(p),
+  'project:wally': name => wallyInstall(name),
+  'git:fileAt': (name, rev, rel) => fileAt(name, rev, rel),
+  'git:commitFiles': (name, hash) => commitFiles(name, hash),
+  'git:fileLog': (name, rel) => fileLog(name, rel),
+  'git:moreCommits': (name, skip) => moreCommits(name, skip),
+  'git:restore': (name, rev, rel) => restoreFile(name, rev, rel),
+  'git:discard': (name, rel, untracked) => discardFile(name, rel, untracked),
+  'search:files': name => listAllFiles(name),
+  'search:text': (name, q, opts) => searchText(name, q, opts),
   'rojo:start': key => startServe(key),
   'rojo:stop': key => stopServe(key),
   'rojo:restart': key => restartServe(key),
@@ -628,31 +1499,34 @@ const handlers = {
   'rojo:fixClashes': () => fixClashes(),
   'rojo:logs': key => getServe(key).logs,
   'rojo:refresh': () => refreshRojoProjects(),
+  'rojo:build': key => buildPlace(key),
+  'place:detect': () => detectPlaces(),
+  'place:link': (name, input) => linkPlace(name, input),
+  'place:unlink': name => unlinkPlace(name),
+  'place:open': name => openPlace(name),
+  'studio:openConnect': name => openAndConnect(name),
+  'setup:status': () => setupStatus(),
+  'setup:action': kind => setupAction(kind),
+  'templates:list': () => listTemplates(),
+  'templates:add': () => addTemplate(),
+  'templates:remove': file => removeTemplate(file),
+  'project:create': opts => createProject(opts),
+  'app:version': () => app.getVersion(),
+  'studio:openFile': async p => { const f = safePath(p); if (!/\.rbxlx?$/i.test(f)) return { ok: false, error: 'Not a Roblox place file' }; const err = await shell.openPath(f); return { ok: !err, error: err || null }; },
   'fs:list': dir => listDir(dir),
-  'fs:read': file => readPreview(file),
-  'fs:write': (file, text, expectedMtime, eol, bom) => writeText(file, text, expectedMtime, eol, bom),
+  'fs:read': file => readFileForEdit(file),
+  'fs:write': (file, text, mtime, eol, bom) => writeText(file, text, mtime, eol, bom),
+  'fs:create': (dir, name, isDir) => createEntry(dir, name, isDir),
+  'fs:rename': (from, name) => renameEntry(from, name),
+  'fs:trash': p => trashEntry(p),
   'shell:open': async p => { const err = await shell.openPath(safePath(p)); return { ok: !err, error: err || null }; },
-  'studio:open': async p => {
-    const f = safePath(p);
-    if (!/\.rbxlx?$/i.test(f)) return { ok: false, error: 'Not a Roblox place file' };
-    const err = await shell.openPath(f); // same as double-clicking it: opens in Roblox Studio
-    return { ok: !err, error: err || null };
-  },
   'shell:reveal': p => { shell.showItemInFolder(safePath(p)); return { ok: true }; },
-  'shell:external': url => { if (/^https:\/\/github\.com\//.test(String(url))) shell.openExternal(url); return { ok: true }; },
-  'settings:set': patch => {
-    for (const k of ['autoRestart', 'notifications', 'startWithWindows']) if (k in patch) settings[k] = !!patch[k];
-    saveSettings();
-    if ('startWithWindows' in patch) applyLoginItem();
-    if (patch.autoRestart === false) {
-      for (const s of serves.values()) if (s.timer) { clearTimeout(s.timer); s.timer = null; s.wantRunning = false; s.status = 'error'; s.retryAt = null; setServing(s.key, false); emitServe(s.key); }
-    }
-    return publicSettings();
-  },
+  'shell:external': url => { if (/^https:\/\/(github\.com|create\.roblox\.com|www\.roblox\.com)\//.test(String(url))) shell.openExternal(url); return { ok: true }; },
+  'app:quit': () => quitApp(),
 };
 for (const [ch, fn] of Object.entries(handlers)) ipcMain.handle(ch, (_e, ...args) => fn(...args));
 
-// ---------------------------------------------------------------- lifecycle
+// ================================================================ lifecycle
 app.on('second-instance', showWindow);
 app.on('window-all-closed', () => { /* keep running in the tray */ });
 app.on('before-quit', () => { if (!quitting) quitApp(); });
@@ -666,17 +1540,23 @@ app.whenReady().then(async () => {
   applyLoginItem();
   createWindow(!process.argv.includes('--hidden'));
 
+  await ensureAutoSync();
+  if (!config.githubUser) ghUser().then(u => { if (u) { config.githubUser = u; writeConfig(); send('config:update', config); } });
   loadLog(true);
   fs.watchFile(LOG_FILE, { interval: 1500 }, () => loadLog(false));
   refreshAutosync();
   setInterval(refreshAutosync, 15000);
 
-  // Re-serve whatever was serving when the app last closed.
   await refreshRojoProjects();
   for (const key of [...settings.serving]) {
     if (rojoProjects.has(key)) startServe(key, true);
     else setServing(key, false);
   }
   scanAll();
-  setInterval(scanAll, 2 * 60 * 1000);
+  scheduleScans();
+  detectPlaces().catch(e => console.error('detectPlaces', e));
+  setInterval(() => detectPlaces().catch(() => {}), 5 * 60 * 1000);
+  // Mark logs from before this launch as seen, then watch Studio every few seconds.
+  try { for (const f of fs.readdirSync(STUDIO_LOGS)) if (Date.now() - fs.statSync(path.join(STUDIO_LOGS, f)).mtimeMs > 5 * 60000) seenStudioLogs.add(f); } catch { /* no Studio */ }
+  setInterval(() => studioWatch().catch(e => console.error('studioWatch', e)), 8000);
 });
