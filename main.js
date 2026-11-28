@@ -242,6 +242,7 @@ async function scanAll() {
     send('projects:all', [...projects.values()]);
     await pool(dirs, 5, async d => { const info = await scanRepo(d); projects.set(d.name, info); send('project:update', info); });
     await refreshRojoProjects();
+    send('icons:custom', customIcons());
   } catch (e) { console.error('scanAll', e); }
   finally {
     scanning = false; send('scan:state', false);
@@ -493,6 +494,185 @@ async function discardFile(name, rel, untracked) {
   return { ok: true };
 }
 
+// ================================================================ git + GitHub controls
+const safeRepoName = s => String(s).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'project';
+async function gitInit(name) {
+  const p = projects.get(name);
+  if (!p) return { ok: false, error: 'Unknown project' };
+  if (p.gitType === 'repo') return { ok: true };
+  const LONG = { timeout: 15 * 60 * 1000 };
+  let r = await git(p.dir, ['init', '-b', 'main']);
+  if (!r.ok) return { ok: false, error: r.err.trim() };
+  const gi = path.join(p.dir, '.gitignore');
+  if (!fs.existsSync(gi)) fs.writeFileSync(gi, '*.rbxl.lock\n*.rbxlx.lock\nsourcemap.json\n/Packages\n/ServerPackages\n/DevPackages\n');
+  await git(p.dir, ['add', '-A'], LONG);
+  r = await git(p.dir, ['commit', '-q', '-m', 'Start version history (Project Hub)'], LONG);
+  if (!r.ok && !/nothing to commit/.test(r.out + r.err)) return { ok: false, error: r.err.trim().split('\n').pop() };
+  appendLog(`[${name}] committed: Start version history`);
+  await rescanOne(name);
+  return { ok: true };
+}
+async function ghCreateRepo(name, visibility, repoName) {
+  const dir = repoDir(name);
+  const p = projects.get(name);
+  if (p.gitType !== 'repo') { const r = await gitInit(name); if (!r.ok) return r; }
+  if ((await git(dir, ['remote', 'get-url', 'origin'])).ok) return { ok: false, error: 'This project is already connected to a repo. Disconnect it first.' };
+  if (!(await git(dir, ['rev-parse', '--verify', '-q', 'HEAD'])).ok) {
+    await git(dir, ['add', '-A'], { timeout: 900000 });
+    await git(dir, ['commit', '-q', '-m', 'First commit (Project Hub)'], { timeout: 900000 });
+  }
+  const r = await run(findGh(), ['repo', 'create', safeRepoName(repoName || name), visibility === 'public' ? '--public' : '--private', '--source', dir, '--remote', 'origin', '--push'], { timeout: 900000, cwd: dir });
+  if (!r.ok) return { ok: false, error: (r.err || r.out).trim().split('\n').pop() };
+  appendLog(`[${name}] pushed new branch ${(await git(dir, ['branch', '--show-current'])).out.trim() || 'main'}`);
+  await rescanOne(name);
+  return { ok: true, url: (r.out.match(/https:\/\/github\.com\/\S+/) || [null])[0] };
+}
+// Connect a project to an existing GitHub repo. Never force-pushes or merges unrelated histories.
+async function connectRemote(name, url) {
+  url = String(url || '').trim();
+  if (/^[\w.-]+\/[\w.-]+$/.test(url)) url = `https://github.com/${url}.git`;
+  if (!/^(https:\/\/|git@)/.test(url)) return { ok: false, error: 'Paste a GitHub link like https://github.com/you/repo' };
+  const p = projects.get(name);
+  if (p.gitType !== 'repo') { const r = await gitInit(name); if (!r.ok) return r; }
+  const dir = repoDir(name);
+  const has = (await git(dir, ['remote', 'get-url', 'origin'])).ok;
+  let r = await git(dir, has ? ['remote', 'set-url', 'origin', url] : ['remote', 'add', 'origin', url]);
+  if (!r.ok) return { ok: false, error: r.err.trim() };
+  r = await git(dir, ['fetch', 'origin'], { timeout: 600000 });
+  if (!r.ok) return { ok: false, error: 'Connected, but could not reach the repo: ' + r.err.trim().split('\n').pop() };
+  const branch = (await git(dir, ['branch', '--show-current'])).out.trim() || 'main';
+  const remoteHead = (await git(dir, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])).out.trim().replace(/^origin\//, '');
+  const remoteBranches = (await git(dir, ['branch', '-r', '--format=%(refname:short)'])).out.split('\n').map(s => s.trim()).filter(s => s && s !== 'origin/HEAD' && s !== 'origin');
+  let note = null;
+  if (!remoteBranches.length) {
+    r = await git(dir, ['push', '-u', 'origin', branch], { timeout: 600000 });
+    note = r.ok ? 'The repo was empty, so your project was pushed to it.' : 'Connected, but the first push failed: ' + r.err.trim().split('\n').pop();
+  } else {
+    const target = remoteBranches.includes(`origin/${branch}`) ? branch : (remoteHead || remoteBranches[0].replace(/^origin\//, ''));
+    const related = (await git(dir, ['merge-base', 'HEAD', `origin/${target}`])).ok;
+    if (related) {
+      await git(dir, ['branch', `--set-upstream-to=origin/${target}`]);
+      note = `Connected and tracking ${target}. Sync to bring both sides together.`;
+    } else {
+      note = 'Connected, but this folder and the repo have different histories, so nothing was merged. Pick which one to keep before syncing.';
+    }
+  }
+  await rescanOne(name);
+  return { ok: true, note };
+}
+async function disconnectRemote(name) {
+  const r = await git(repoDir(name), ['remote', 'remove', 'origin']);
+  await rescanOne(name);
+  return r.ok ? { ok: true } : { ok: false, error: r.err.trim() };
+}
+let ghRepoCache = null;
+async function ghRepos(force) {
+  if (ghRepoCache && !force && Date.now() - ghRepoCache.at < 60000) return ghRepoCache.list;
+  const r = await run(findGh(), ['repo', 'list', '--limit', '300', '--json', 'name,nameWithOwner,url,isPrivate,description,updatedAt,isArchived,isFork'], { timeout: 60000 });
+  if (!r.ok) throw new Error(/auth|login/i.test(r.err) ? 'Log in to GitHub first (Settings → Setup)' : r.err.trim().split('\n').pop());
+  const local = new Set([...projects.values()].map(p => (p.remote || '').toLowerCase().replace(/\.git$/, '').replace(/\/$/, '')));
+  const list = JSON.parse(r.out).map(x => ({ ...x, local: local.has(x.url.toLowerCase()) }));
+  ghRepoCache = { at: Date.now(), list };
+  return list;
+}
+async function ghClone(nameWithOwner, folderName) {
+  const folder = String(folderName || nameWithOwner.split('/').pop()).replace(/[<>:"/\\|?*]+/g, '').trim();
+  const dir = path.join(PROJECTS_DIR, folder);
+  if (fs.existsSync(dir)) return { ok: false, error: `A folder called "${folder}" already exists` };
+  const r = await run('git', ['clone', `https://github.com/${nameWithOwner}.git`, dir], { timeout: 1800000 });
+  if (!r.ok) return { ok: false, error: r.err.trim().split('\n').pop() };
+  appendLog(`[clone] cloned new repo ${folder}`);
+  ghRepoCache = null;
+  projects.set(folder, await scanRepo({ name: folder, dir, gitType: 'repo' }));
+  send('project:update', projects.get(folder));
+  await refreshRojoProjects();
+  return { ok: true, name: folder };
+}
+async function setVisibility(name, vis) {
+  const p = projects.get(name);
+  const m = p && p.github && p.github.match(/github\.com\/([^/]+\/[^/]+)/);
+  if (!m) return { ok: false, error: 'Not connected to a GitHub repo' };
+  const r = await run(findGh(), ['repo', 'edit', m[1], '--visibility', vis === 'public' ? 'public' : 'private', '--accept-visibility-change-consequences'], { timeout: 60000 });
+  return r.ok ? { ok: true } : { ok: false, error: r.err.trim().split('\n').pop() };
+}
+async function repoInfo(name) {
+  const p = projects.get(name);
+  const m = p && p.github && p.github.match(/github\.com\/([^/]+\/[^/]+)/);
+  if (!m) return null;
+  const r = await run(findGh(), ['repo', 'view', m[1], '--json', 'visibility,defaultBranchRef,description,stargazerCount,url'], { timeout: 30000 });
+  if (!r.ok) return { error: r.err.trim().split('\n').pop() };
+  const j = JSON.parse(r.out);
+  return { visibility: j.visibility, defaultBranch: j.defaultBranchRef && j.defaultBranchRef.name, description: j.description, url: j.url, stars: j.stargazerCount };
+}
+async function branches(name) {
+  const dir = repoDir(name);
+  const r = await git(dir, ['branch', '-a', '--format=%(refname:short)%09%(HEAD)%09%(committerdate:iso-strict)']);
+  const out = [];
+  for (const line of r.out.split('\n').filter(Boolean)) {
+    const [ref, head, date] = line.split('\t');
+    if (ref === 'origin/HEAD' || ref === 'origin') continue;
+    out.push({ name: ref, current: head === '*', remote: ref.startsWith('origin/'), time: Date.parse(date) || 0 });
+  }
+  return out;
+}
+async function switchBranch(name, branch, create) {
+  const dir = repoDir(name);
+  branch = String(branch || '').trim();
+  if (!branch || /[\s~^:?*[\\]/.test(branch)) return { ok: false, error: 'That branch name is not allowed' };
+  let r;
+  if (create) r = await git(dir, ['switch', '-c', branch]);
+  else if (branch.startsWith('origin/')) r = await git(dir, ['switch', '--track', branch]);
+  else r = await git(dir, ['switch', branch]);
+  if (!r.ok) return { ok: false, error: /would be overwritten|local changes/.test(r.err) ? 'You have uncommitted changes that clash with that branch. Commit first, then switch.' : r.err.trim().split('\n').pop() };
+  await rescanOne(name);
+  return { ok: true };
+}
+async function deleteProject(name) {
+  const p = projects.get(name);
+  if (!p) return { ok: false, error: 'Unknown project' };
+  for (const s of serves.values()) if (s.key.split('/')[0] === name && (s.proc || s.timer)) stopServe(s.key);
+  await new Promise(r => setTimeout(r, 600));
+  await shell.trashItem(p.dir);
+  projects.delete(name);
+  delete settings.placeLinks[name];
+  saveSettings();
+  send('projects:all', [...projects.values()]);
+  await refreshRojoProjects();
+  return { ok: true };
+}
+
+// ================================================================ custom project icons
+const CUSTOM_ICONS_DIR = path.join(app.getPath('userData'), 'custom-icons');
+const iconFile = name => path.join(CUSTOM_ICONS_DIR, safeRepoName(name).toLowerCase() + '.png');
+function customIcons() {
+  const out = {};
+  for (const name of projects.keys()) {
+    const f = iconFile(name);
+    if (fs.existsSync(f)) out[name] = 'data:image/png;base64,' + fs.readFileSync(f).toString('base64');
+  }
+  return out;
+}
+async function setCustomIcon(name, fromGame) {
+  let img;
+  if (fromGame) return { ok: false, error: 'Unknown option' };
+  const r = await dialog.showOpenDialog(win, { title: `Choose an icon for ${name}`, filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'ico'] }], properties: ['openFile'] });
+  if (r.canceled || !r.filePaths[0]) return { ok: false, cancelled: true };
+  img = nativeImage.createFromPath(r.filePaths[0]);
+  if (img.isEmpty()) return { ok: false, error: 'That image could not be read' };
+  const { width, height } = img.getSize();
+  const side = Math.min(width, height);
+  img = img.crop({ x: Math.floor((width - side) / 2), y: Math.floor((height - side) / 2), width: side, height: side }).resize({ width: 256, height: 256, quality: 'best' });
+  fs.mkdirSync(CUSTOM_ICONS_DIR, { recursive: true });
+  fs.writeFileSync(iconFile(name), img.toPNG());
+  send('icons:custom', customIcons());
+  return { ok: true };
+}
+function clearCustomIcon(name) {
+  try { fs.unlinkSync(iconFile(name)); } catch { /* none */ }
+  send('icons:custom', customIcons());
+  return { ok: true };
+}
+
 // ================================================================ search
 const WALK_SKIP = new Set(['.git', 'node_modules', 'Packages', 'ServerPackages', 'DevPackages']);
 async function walkFiles(root, cap = 20000) {
@@ -586,7 +766,7 @@ function getServe(key) {
   if (!s) { s = { key, status: 'stopped', proc: null, logs: [], restarts: 0, backoff: 0, timer: null, wantRunning: false, lastError: null, retryAt: null, startedAt: null, port: null, failNotified: false, runningSince: null }; serves.set(key, s); }
   return s;
 }
-const servePublic = s => ({ status: s.status, port: s.port, startedAt: s.startedAt, restarts: s.restarts, lastError: s.lastError, retryAt: s.retryAt, version: s.version || null, running: !!s.proc });
+const servePublic = s => ({ status: s.status, port: s.port, temp: !!s.portOverride, startedAt: s.startedAt, restarts: s.restarts, lastError: s.lastError, retryAt: s.retryAt, version: s.version || null, running: !!s.proc });
 function rojoList() { return [...rojoProjects.values()].map(p => ({ ...p, serve: servePublic(getServe(p.key)) })); }
 function emitServe(key) { send('rojo:serve', { key, serve: servePublic(getServe(key)) }); updateTray(); }
 function pushLog(s, line) {
@@ -1087,6 +1267,32 @@ async function studioWatch() {
         }
       }
     }
+    // Linked projects don't need a "waiting for publish" entry any more.
+    settings.pendingPublish = settings.pendingPublish.filter(pp => !settings.placeLinks[pp.name]);
+    // Temporary default-port serves: once the project is published and its Studio window is closed,
+    // move the serve back to the project's own port (the published game reconnects there).
+    for (const s of serves.values()) {
+      if (!s.proc || !s.portOverride || s.status !== 'running') continue;
+      const name = s.key.split('/')[0];
+      const link = settings.placeLinks[name];
+      if (!link) continue;
+      let active = false;
+      for (const f of files) {
+        try {
+          const full = path.join(STUDIO_LOGS, f);
+          if (now - fs.statSync(full).mtimeMs > 90000) continue;
+          const info = await parseStudioLog(full);
+          if (String(info.placeId) === String(link.placeId) || Math.abs(info.started - (s.startedAt || 0)) < 180000) { active = true; break; }
+        } catch { /* gone */ }
+      }
+      if (!active) {
+        const key = s.key;
+        stopServe(key);
+        for (let i = 0; i < 40 && s.proc; i++) await new Promise(res => setTimeout(res, 125));
+        startServe(key, false, null);
+        notify('rojo', `${name} moved to its own Rojo port`, 'The temporary default port 34872 is free again. Opening the published game connects on the project\'s port.');
+      }
+    }
     if (linked) { saveSettings(); await fillPlaceInfo(); publishLinks(); }
   } finally { watchBusy = false; }
 }
@@ -1517,7 +1723,7 @@ function setSettings(patch) {
 const handlers = {
   'app:init': () => ({
     projects: [...projects.values()], rojo: rojoList(), log: logEntries, autosync: autosyncState, scanning,
-    settings: publicSettings(), config, places: publicLinks(),
+    settings: publicSettings(), config, places: publicLinks(), customIcons: customIcons(),
     paths: { projects: PROJECTS_DIR, autosync: AUTOSYNC_DIR, log: LOG_FILE, script: SCRIPT, config: CONFIG_FILE },
   }),
   'git:rescan': () => { scanAll(); return true; },
@@ -1553,6 +1759,19 @@ const handlers = {
   'place:unlink': name => unlinkPlace(name),
   'place:open': name => openPlace(name),
   'studio:openConnect': name => openAndConnect(name),
+  'git:init': name => gitInit(name),
+  'git:createRemote': (name, vis, repoName) => ghCreateRepo(name, vis, repoName),
+  'git:connect': (name, url) => connectRemote(name, url),
+  'git:disconnect': name => disconnectRemote(name),
+  'git:branches': name => branches(name),
+  'git:switch': (name, branch, create) => switchBranch(name, branch, create),
+  'gh:repos': force => ghRepos(force),
+  'gh:clone': (nwo, folder) => ghClone(nwo, folder),
+  'gh:visibility': (name, vis) => setVisibility(name, vis),
+  'gh:info': name => repoInfo(name),
+  'project:delete': name => deleteProject(name),
+  'icon:set': name => setCustomIcon(name),
+  'icon:clear': name => clearCustomIcon(name),
   'setup:status': () => setupStatus(),
   'setup:action': kind => setupAction(kind),
   'templates:list': () => listTemplates(),

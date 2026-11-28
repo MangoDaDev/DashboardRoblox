@@ -145,3 +145,18 @@ mark { background: rgba(245, 177, 66, .35); color: var(--text); border-radius: 2
 .st.skip { font-size: 13px; }
 .setting .st { margin-right: 2px; }
 .btn.ghost.danger { color: var(--red); }
+
+/* git card, link-style buttons, sync bar */
+.git-card { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 14px; background: var(--panel-2); color: var(--muted); }
+.git-card > svg { flex: none; }
+.git-card .grow { flex: 1; min-width: 0; }
+.git-card b { color: var(--text); }
+.git-card .muted { font-size: 12px; margin-top: 2px; }
+.git-card.warn { border-color: rgba(245, 177, 66, .35); background: rgba(245, 177, 66, .06); }
+.git-card.off { border-style: dashed; }
+b.link, .link { cursor: pointer; }
+b.link:hover { text-decoration: underline; }
+.linkbtn { border: 0; background: none; color: inherit; font: inherit; cursor: pointer; padding: 1px 4px; border-radius: 5px; display: inline-flex; align-items: center; gap: 4px; }
+.linkbtn:hover { background: var(--panel-3); color: var(--text); }
+.syncbar { display: flex; align-items: center; gap: 4px; padding: 8px 10px 0; font-size: 12.5px; color: var(--muted); }
+.syncbar .btn.sm { padding: 3px 7px; }

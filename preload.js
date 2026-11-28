@@ -1,7 +1,7 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
 
-const EVENTS = new Set(['projects:all', 'project:update', 'scan:state', 'log:update', 'autosync:status', 'rojo:projects', 'rojo:serve', 'rojo:log', 'places:update', 'config:update', 'create:progress']);
+const EVENTS = new Set(['projects:all', 'project:update', 'scan:state', 'log:update', 'autosync:status', 'rojo:projects', 'rojo:serve', 'rojo:log', 'places:update', 'config:update', 'create:progress', 'icons:custom']);
 
 contextBridge.exposeInMainWorld('hub', {
   invoke: (channel, ...args) => ipcRenderer.invoke(channel, ...args),

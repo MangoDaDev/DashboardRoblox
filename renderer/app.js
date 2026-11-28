@@ -59,7 +59,7 @@ const ic = (n, s = 16) => `<svg class="ic" width="${s}" height="${s}" viewBox="0
 const S = {
   view: 'projects', projects: new Map(), rojo: new Map(), log: [], autosync: null, settings: {}, config: {}, paths: {}, places: {}, scanning: false,
   selected: null, search: '', pfilter: 'all', psort: 'recent', rfilter: 'all', afilter: 'all', activityLimit: 40,
-  logsOpen: new Set(), rojoLogs: new Map(), lastRun: new Map(),
+  logsOpen: new Set(), rojoLogs: new Map(), lastRun: new Map(), repoInfo: new Map(), customIcons: {},
   openCommits: new Map(), // project -> Map(hash -> files[] | 'loading')
   extraCommits: new Map(), // project -> commits loaded with "Load more"
 };
@@ -121,7 +121,9 @@ function patchList(container, items, keyFn, renderFn) {
     if (!el) el = make(key, html);
     else {
       existing.delete(key);
-      if (el._html !== html && !el.contains(document.activeElement)) { const n = make(key, html); el.replaceWith(n); el = n; }
+      // Only hold back a row while you're typing in it (e.g. the port box); buttons update instantly.
+      const typing = el.contains(document.activeElement) && document.activeElement.matches('input, textarea, select');
+      if (el._html !== html && !typing) { const n = make(key, html); el.replaceWith(n); el = n; }
     }
     const want = prev ? prev.nextElementSibling : container.firstElementChild;
     if (want !== el) container.insertBefore(el, want);
@@ -147,6 +149,8 @@ async function act(channel, okMsg, ...args) {
 }
 const hue = name => { let h = 0; for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
 function avatar(name, cls = '') {
+  const custom = (S.customIcons || {})[name];
+  if (custom) return `<img class="avatar img ${cls}" src="${custom}" alt="">`;
   const link = S.places[name];
   if (link && link.icon) return `<img class="avatar img ${cls}" src="${link.icon}" alt="" title="${esc(link.gameName || name)}">`;
   return `<div class="avatar ${cls}" style="--h:${hue(name)}">${esc(((name.match(/[A-Za-z0-9]/) || ['?'])[0]).toUpperCase())}</div>`;
@@ -375,7 +379,7 @@ VIEWS.projects = {
   sub: () => `${[...S.projects.values()].filter(p => p.gitType === 'repo').length} git repos in ${S.paths.projects || 'your projects folder'}`,
   actions: () => {
     const att = [...S.projects.values()].filter(p => pinfo(p).attention && pinfo(p).probs.length).length;
-    return `<button class="btn primary" data-action="new-project">${ic('plus', 14)}New project</button>${att ? `<button class="btn" data-action="dismiss-all" title="Hide current problems until something new goes wrong">${ic('check', 14)}Dismiss all (${att})</button>` : ''}
+    return `<button class="btn primary" data-action="new-project">${ic('plus', 14)}New project</button><button class="btn" data-action="clone" title="Download one of your GitHub repos to this PC">${ic('pull', 14)}Clone from GitHub</button>${att ? `<button class="btn" data-action="dismiss-all" title="Hide current problems until something new goes wrong">${ic('check', 14)}Dismiss all (${att})</button>` : ''}
       <button class="btn" data-action="rescan" ${S.scanning ? 'disabled' : ''}>${S.scanning ? `<span class="spin">${ic('refresh', 14)}</span>Scanning…` : `${ic('refresh', 14)}Refresh`}</button>`;
   },
   shell: () => `
@@ -451,7 +455,7 @@ function projectDetail(p) {
   acts.push(`<button class="btn" data-action="code-open" data-name="${n}">${ic('code', 14)}Code</button>`);
   for (const r of rojos) {
     acts.push(isActive(r)
-      ? `<button class="btn" data-action="rojo-stop" data-key="${esc(r.key)}">${ic('stop', 13)}Stop Rojo :${r.port}</button>`
+      ? `<button class="btn" data-action="rojo-stop" data-key="${esc(r.key)}">${ic('stop', 13)}Stop Rojo :${(r.serve && r.serve.port) || r.port}</button>`
       : `<button class="btn" data-action="rojo-start" data-key="${esc(r.key)}">${ic('play', 13)}Serve :${r.port}</button>`);
   }
   if (isRepo) {
@@ -477,6 +481,7 @@ function projectDetail(p) {
          ${studioBtn(p.name, 'btn sm primary', 'Open in Studio')}<button class="btn sm ghost" data-action="place-link" data-name="${n}" title="Already published? Link it">${ic('link', 13)}</button>`
       : `<div class="ph">${ic('box', 22)}</div><div class="grow"><b>No published game linked</b><div class="muted" style="font-size:12px">Found by itself once you open the game in Studio and Rojo connects, or link it yourself.</div></div>
          <button class="btn sm" data-action="place-link" data-name="${n}">${ic('link', 13)}Link game…</button>`}</div>`;
+  body += gitCard(p);
   if (isRepo) {
     const c0 = p.commits && p.commits[0];
     body += `<div class="dstats">
@@ -511,6 +516,111 @@ function projectDetail(p) {
     <div class="dactions">${acts.join('')}</div>
     ${banners}${body}`;
 }
+// ---- Git & GitHub card
+function gitCard(p) {
+  const n = esc(p.name);
+  if (p.gitType === 'worktree') return '';
+  if (p.gitType !== 'repo') {
+    return `<div class="git-card off">${ic('history', 20)}<div class="grow"><b>Version history is off</b><div class="muted">Turn it on to get snapshots, the time machine, AutoSync and GitHub backup.</div></div>
+      <button class="btn sm primary" data-action="git-init" data-name="${n}">${ic('play', 12)}Turn on</button></div>`;
+  }
+  if (!p.remote) {
+    return `<div class="git-card warn">${ic('github', 20)}<div class="grow"><b>Not on GitHub</b><div class="muted">Saved on this PC only. Put it on GitHub to back it up and use it on your other devices.</div></div>
+      <button class="btn sm primary" data-action="git-create" data-name="${n}">${ic('plus', 12)}New repo</button>
+      <button class="btn sm" data-action="git-connect" data-name="${n}">${ic('link', 12)}Connect existing…</button></div>`;
+  }
+  const info = S.repoInfo.get(p.name);
+  if (!info && p.github) { S.repoInfo.set(p.name, 'loading'); hub.invoke('gh:info', p.name).then(i => { S.repoInfo.set(p.name, i || {}); render(); }).catch(() => S.repoInfo.set(p.name, {})); }
+  const vis = info && info !== 'loading' && info.visibility;
+  const short = p.github ? p.github.replace('https://github.com/', '') : p.remote;
+  return `<div class="git-card">${ic('github', 20)}<div class="grow"><b class="link" data-action="github" data-url="${esc(p.github || '')}">${esc(short)}</b>
+      <div class="muted">${vis ? `<span class="badge ${vis === 'PUBLIC' ? 'warn' : ''}">${vis === 'PUBLIC' ? 'Public' : 'Private'}</span> · ` : ''}branch <button class="linkbtn" data-action="branch-menu" data-name="${n}">${ic('commit', 11)} ${esc(p.branch || '?')} ▾</button>${p.ahead ? ` · ${p.ahead} to push` : ''}${p.behind ? ` · ${p.behind} to pull` : ''}</div></div>
+      <button class="btn sm icon" data-action="p-pull" data-name="${n}" title="Pull">${ic('pull', 13)}</button>
+      <button class="btn sm icon" data-action="p-push" data-name="${n}" title="Push">${ic('push', 13)}</button>
+      <button class="btn sm icon" data-action="git-menu" data-name="${n}" title="Repo options">•••</button></div>`;
+}
+async function gitMenu(name, x, y) {
+  const p = S.projects.get(name);
+  const info = S.repoInfo.get(name) || {};
+  const items = [
+    { label: 'Open on GitHub', icon: 'github', run: () => hub.invoke('shell:external', p.github) },
+    { label: 'Switch or create branch…', icon: 'commit', run: () => branchMenu(name, x, y) },
+  ];
+  if (info.visibility) items.push({ label: info.visibility === 'PUBLIC' ? 'Make private' : 'Make public…', icon: 'eye', run: () => toggleVisibility(name, info.visibility) });
+  items.push('-', { label: 'Connect to a different repo…', icon: 'link', run: () => repoDialogConnect(name) },
+    { label: 'Disconnect from GitHub', icon: 'close', danger: true, run: async () => { if (confirm(`Disconnect ${name} from ${p.github || p.remote}?\n\nNothing is deleted. The repo stays on GitHub and your files stay here. AutoSync just stops pushing.`)) { const r = await act('git:disconnect', 'Disconnected', name); if (r && r.ok) S.repoInfo.delete(name); } } });
+  contextMenu(x, y, items);
+}
+async function toggleVisibility(name, current) {
+  const toPublic = current !== 'PUBLIC';
+  if (!confirm(toPublic ? `Make ${name} public? Anyone on the internet will be able to see all of its code and history.` : `Make ${name} private?`)) return;
+  const r = await act('gh:visibility', toPublic ? 'Now public' : 'Now private', name, toPublic ? 'public' : 'private');
+  if (r && r.ok) { S.repoInfo.delete(name); render(); }
+}
+async function branchMenu(name, x, y) {
+  let list = [];
+  try { list = await hub.invoke('git:branches', name); } catch (e) { toast(cleanErr(e), 'error'); return; }
+  const local = list.filter(b => !b.remote).sort((a, b) => b.time - a.time);
+  const localNames = new Set(local.map(b => b.name));
+  const remote = list.filter(b => b.remote && !localNames.has(b.name.replace(/^origin\//, '')));
+  const items = local.map(b => ({ label: b.name + (b.current ? '  (current)' : ''), icon: b.current ? 'check' : 'commit', run: () => { if (!b.current) act('git:switch', `Switched to ${b.name}`, name, b.name, false); } }));
+  if (remote.length) items.push('-', ...remote.map(b => ({ label: `${b.name.replace(/^origin\//, '')}  (from GitHub)`, icon: 'pull', run: () => act('git:switch', `Switched to ${b.name.replace(/^origin\//, '')}`, name, b.name, false) })));
+  items.push('-', { label: 'New branch…', icon: 'plus', run: async () => {
+    const v = await modal({ title: 'New branch', text: 'Your current changes come with you to the new branch.', fields: [{ id: 'b', label: 'Branch name', placeholder: 'new-shop-ui' }], ok: 'Create & switch' });
+    if (v && v.b.trim()) act('git:switch', `Now on ${v.b.trim()}`, name, v.b.trim().replace(/\s+/g, '-'), true);
+  } });
+  contextMenu(x, y, items);
+}
+async function repoDialogCreate(name) {
+  const su = S.setup || await hub.invoke('setup:status');
+  if (!su.ghUser) { toast('Log in to GitHub first (Settings → Setup on this PC)', 'error'); setView('settings'); return; }
+  const v = await modal({ title: `Put ${name} on GitHub`, text: `Makes a new repo on ${esc(su.ghUser)} and uploads this project. AutoSync keeps it backed up after that.`,
+    fields: [{ id: 'repo', label: 'Repo name', value: name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') },
+      { id: 'vis', type: 'select', label: 'Who can see it', value: 'private', options: [{ value: 'private', label: 'Private (only you)' }, { value: 'public', label: 'Public (anyone)' }] }], ok: 'Create repo' });
+  if (!v) return;
+  toast('Creating the repo and uploading. Big projects take a minute…', 'info', 5000);
+  const r = await act('git:createRemote', null, name, v.vis, v.repo);
+  if (r && r.ok) toast('It\'s on GitHub now', 'ok');
+}
+async function repoDialogConnect(name) {
+  let repos = [];
+  try { repos = await hub.invoke('gh:repos'); } catch { /* not logged in: paste only */ }
+  const fields = [];
+  if (repos.length) fields.push({ id: 'pick', type: 'select', label: 'One of your repos', value: '', options: [{ value: '', label: 'Choose…' }, ...repos.filter(x => !x.local && !x.isArchived).map(x => ({ value: x.url, label: `${x.nameWithOwner}${x.isPrivate ? ' · private' : ''}` }))] });
+  fields.push({ id: 'url', label: repos.length ? '…or paste any GitHub link' : 'GitHub link', placeholder: 'https://github.com/you/repo' });
+  const v = await modal({ title: `Connect ${name} to a repo`, text: 'Nothing gets overwritten. If the folder and the repo have different histories, Project Hub tells you instead of merging them.', fields, ok: 'Connect' });
+  if (!v) return;
+  const url = (v.url || '').trim() || v.pick;
+  if (!url) { toast('Pick a repo or paste a link', 'error'); return; }
+  const r = await act('git:connect', null, name, url);
+  if (r && r.ok) { S.repoInfo.delete(name); toast(r.note || 'Connected', 'ok', 9000); }
+}
+async function cloneDialog() {
+  let repos;
+  try { repos = await hub.invoke('gh:repos', true); } catch (e) { toast(cleanErr(e), 'error'); return; }
+  const list = repos.filter(r => !r.local && !r.isArchived).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  if (!list.length) { toast('Every repo on your GitHub is already on this PC', 'ok'); return; }
+  openPalette(list.map(r => ({ label: r.nameWithOwner, hint: `${r.isPrivate ? 'private · ' : ''}updated ${ago(Date.parse(r.updatedAt))}`, icon: 'pull', search: `${r.nameWithOwner} ${r.description || ''}`, run: async () => {
+    toast(`Downloading ${r.nameWithOwner}…`, 'info', 4000);
+    const res = await act('gh:clone', null, r.nameWithOwner);
+    if (res && res.ok) { toast(`${res.name} is ready`, 'ok'); S.selected = res.name; S.search = ''; S.pfilter = 'all'; setView('projects'); }
+  } })), 'Pick a GitHub repo to download to this PC…');
+}
+async function gitInitAction(name) {
+  toast(`Turning on version history for ${name}…`, 'info', 3000);
+  const r = await act('git:init', null, name);
+  if (r && r.ok) toast('Version history is on. Want it on GitHub too? Use "New repo".', 'ok', 6000);
+}
+async function deleteProjectDialog(name) {
+  const p = S.projects.get(name);
+  const v = await modal({ title: `Delete ${name}?`, danger: true, ok: 'Move to Recycle Bin',
+    text: `The folder goes to the Recycle Bin, so you can still restore it. ${p && p.github ? 'The GitHub repo is <b>not</b> deleted.' : ''} Rojo serves for it are stopped.`,
+    fields: [{ id: 'confirm', label: `Type "${name}" to confirm` }] });
+  if (!v) return;
+  if (v.confirm.trim() !== name) { toast('The name didn\'t match, so nothing was deleted', 'error'); return; }
+  const r = await act('project:delete', `${name} moved to the Recycle Bin`, name);
+  if (r && r.ok && S.selected === name) S.selected = null;
+}
 function projectMoreMenu(name, x, y) {
   const p = S.projects.get(name);
   if (!p) return;
@@ -530,6 +640,11 @@ function projectMoreMenu(name, x, y) {
     items.push({ label: p.excluded ? 'Turn AutoSync on for this project' : 'Turn AutoSync off for this project', icon: p.excluded ? 'play' : 'pause', run: () => toggleExclude(name) });
   }
   if (p.hasWally) items.push({ label: 'Wally install', icon: 'package', run: () => wally(name) });
+  items.push('-', { label: 'Change icon…', icon: 'image', run: async () => { const r = await act('icon:set', null, name); if (r && r.ok) toast('Icon updated', 'ok'); } });
+  if (S.customIcons[name]) items.push({ label: S.places[name] && S.places[name].icon ? 'Use the game icon again' : 'Remove custom icon', icon: 'undo', run: () => act('icon:clear', null, name) });
+  if (p.gitType !== 'repo' && p.gitType !== 'worktree') items.push({ label: 'Turn on version history', icon: 'history', run: () => gitInitAction(name) });
+  if (p.gitType === 'repo' && !p.remote) items.push({ label: 'Put it on GitHub…', icon: 'github', run: () => repoDialogCreate(name) }, { label: 'Connect to an existing repo…', icon: 'link', run: () => repoDialogConnect(name) });
+  items.push('-', { label: 'Delete project…', icon: 'trash', danger: true, run: () => deleteProjectDialog(name) });
   items.push({ label: link ? 'Change linked place…' : 'Link a published place…', icon: 'link', run: () => linkPlaceDialog(name) });
   contextMenu(x, y, items);
 }
@@ -611,7 +726,7 @@ function rojoRow(r) {
   const active = isActive(r);
   const sub = [r.file !== 'default.project.json' ? r.file : null, r.rojo && r.rojo.missing ? 'Rojo not installed' : `Rojo ${s.version || (r.rojo && r.rojo.version) || ''}`, r.rojo && r.rojo.note, (S.places[r.name] || {}).gameName].filter(Boolean).join(' · ');
   let small = '';
-  if (st === 'running' && s.startedAt) small = `<small>up <span data-since="${s.startedAt}"></span>${s.restarts ? ` · re-served ${s.restarts}×` : ''}</small>`;
+  if (st === 'running' && s.startedAt) small = `<small>${s.port !== r.port ? `<b style="color:var(--amber)">on :${s.port}${s.temp ? ' (temporary, until you publish)' : ''}</b> · ` : ''}up <span data-since="${s.startedAt}"></span>${s.restarts ? ` · re-served ${s.restarts}×` : ''}</small>`;
   else if (st === 'restarting' && s.retryAt) small = `<small>trying again in <span data-until="${s.retryAt}"></span></small>`;
   else if (st === 'starting') small = '<small>waiting for Rojo…</small>';
   const err = (st === 'error' || st === 'restarting') && s.lastError ? `<div class="err" title="${esc(s.lastError)}">${esc(s.lastError)}</div>` : (r.parseError ? `<div class="err">${esc(r.parseError)}</div>` : '');
@@ -876,10 +991,10 @@ function renderSide() {
     for (const b of $$('[data-action="sopt"]', body)) b.classList.toggle('on', !!sr[b.dataset.k]);
     setHTML($('#sres'), res || `<div class="empty" style="padding:30px">Type and press Enter to search every file in this project.</div>`);
   } else if (C.side === 'changes') {
-    if (!p_isRepo()) return setHTML(body, `<div class="empty">This project isn't a git repo.</div>`);
+    if (!p_isRepo()) return setHTML(body, `<div class="empty"><div>Version history is off for this project.<div style="margin-top:12px"><button class="btn primary" data-action="git-init" data-name="${esc(C.project)}">${ic('history', 14)}Turn on version history</button></div></div></div>`);
     const p = S.projects.get(C.project);
     if (!body.querySelector('#cmsg')) {
-      body.innerHTML = `<div class="commit-box"><textarea id="cmsg" rows="3" placeholder="What did you change? (Ctrl+Enter to commit & push)"></textarea>
+      body.innerHTML = `<div id="syncbar" class="syncbar"></div><div class="commit-box"><textarea id="cmsg" rows="3" placeholder="What did you change? (Ctrl+Enter to commit & push)"></textarea>
         <div class="row"><button class="btn sm primary" data-action="side-commit" data-push="1">${ic('commit', 13)}Commit & push</button><button class="btn sm" data-action="side-commit">Commit</button></div></div><div id="clist"></div>`;
       body._html = null;
       const ta = $('#cmsg');
@@ -893,7 +1008,11 @@ function renderSide() {
         ${isDir ? '' : `<button class="btn ghost icon" data-action="open-file" data-rel="${esc(c.path)}" title="Open file">${ic('file', 12)}</button>`}
         <button class="btn ghost icon" data-action="discard" data-rel="${esc(c.path)}" data-x="${x}" title="Throw away this change">${ic('undo', 12)}</button></div>`;
     }).join('');
-    setHTML($('#clist'), list || `<div class="empty" style="padding:30px">${ic('check', 18)}&nbsp;No uncommitted changes.</div>`);
+    const pn = esc(C.project);
+    setHTML($('#syncbar'), `<button class="linkbtn" data-action="branch-menu" data-name="${pn}" title="Switch or create a branch">${ic('commit', 12)} ${esc(p.branch || '?')} ▾</button><span class="spacer"></span>
+      ${p.remote ? `<button class="btn sm ghost" data-action="p-pull" data-name="${pn}" title="Pull from GitHub">${ic('pull', 12)}${p.behind || 0}</button><button class="btn sm ghost" data-action="p-push" data-name="${pn}" title="Push to GitHub">${ic('push', 12)}${p.ahead || 0}</button>`
+        : `<button class="btn sm" data-action="git-create" data-name="${pn}">${ic('github', 12)}Put on GitHub</button>`}`);
+    setHTML($('#clist'), list ||`<div class="empty" style="padding:30px">${ic('check', 18)}&nbsp;No uncommitted changes.</div>`);
   } else if (C.side === 'history') {
     const t = activeTab();
     if (!t || t.kind !== 'file') return setHTML(body, `<div class="empty" style="padding:30px">Open a file to see every saved version of it.</div>`);
@@ -1143,7 +1262,7 @@ function renderStatus() {
     right = `Ln ${pos ? pos.lineNumber : 1}, Col ${pos ? pos.column : 1} · ${t.model.getLanguageId()} · ${t.eol === '\r\n' ? 'CRLF' : 'LF'} · Tab ${S.settings.editorTabSize || 4}`;
   }
   const p = S.projects.get(C.project);
-  const g = p && p.branch ? `${ic('commit', 12)} ${esc(p.branch)}${p.changeCount ? ` · ${p.changeCount} changed` : ''}${p.ahead ? ` · ↑${p.ahead}` : ''}${p.behind ? ` · ↓${p.behind}` : ''}` : '';
+  const g = p && p.branch ? `<button class="linkbtn" data-action="branch-menu" data-name="${esc(p.name)}" title="Switch or create a branch">${ic('commit', 12)} ${esc(p.branch)}</button>${p.changeCount ? ` · <span class="linkbtn" data-action="side" data-v="changes">${p.changeCount} changed</span>` : ''}${p.ahead ? ` · ↑${p.ahead}` : ''}${p.behind ? ` · ↓${p.behind}` : ''}` : '';
   const serving = C.project ? rojoFor(C.project).filter(r => r.serve && r.serve.running).map(r => `${ic('server', 12)} Rojo :${r.serve.port}`).join(' ') : '';
   setHTML($('#status'), `<div>${g}</div><div>${serving}</div><div class="spacer"></div><div>${left}</div><div>${right}</div>`);
 }
@@ -1269,6 +1388,7 @@ function commandItems() {
   const cmd = (label, hint, run, icon = 'zap') => items.push({ label, hint, run, icon });
   for (const [k, l, i, n] of NAV) cmd(`Go to ${l}`, `Ctrl+${n}`, () => setView(k), i);
   cmd('New project…', 'template, code, GitHub repo, Studio', () => newProjectWizard(), 'plus');
+  cmd('Clone a repo from GitHub…', 'download one of your repos', () => cloneDialog(), 'pull');
   cmd('Sync all projects now', 'commit, pull, push', () => act('autosync:action', 'Sync started', 'run'), 'refresh');
   cmd('Commit all projects now', 'no pull or push', () => act('autosync:action', 'Committing everything…', 'commit'), 'commit');
   cmd('Pull all projects now', '', () => act('autosync:action', 'Pulling everything…', 'pull'), 'pull');
@@ -1375,6 +1495,12 @@ document.addEventListener('click', async e => {
     case 'studio-file': act('studio:openFile', 'Opening in Roblox Studio…', d.path); break;
     case 'place-open': act('place:open', 'Opening in Roblox Studio…', d.name); break;
     case 'open-connect': openConnect(d.name); break;
+    case 'clone': cloneDialog(); break;
+    case 'git-init': gitInitAction(d.name); break;
+    case 'git-create': repoDialogCreate(d.name); break;
+    case 'git-connect': repoDialogConnect(d.name); break;
+    case 'git-menu': { const r = el.getBoundingClientRect(); gitMenu(d.name, r.left - 150, r.bottom + 4); break; }
+    case 'branch-menu': { const r = el.getBoundingClientRect(); branchMenu(d.name, r.left, r.bottom + 4); break; }
     case 'new-project': newProjectWizard(); break;
     case 'setup': { const r = await act('setup:action', null, d.k); if (r && r.ok) { toast(['gh-login', 'install-gh', 'install-git', 'install-rojo'].includes(d.k) ? 'Follow the steps in the window that opened, then press "Check again".' : 'Done', 'ok', 6000); refreshSetup(); } break; }
     case 'setup-refresh': S.setup = null; render(); refreshSetup(); break;
@@ -1514,6 +1640,7 @@ hub.on('log:update', entries => { S.log = entries; indexLog(); render(); });
 hub.on('autosync:status', a => { S.autosync = a; render(); });
 hub.on('config:update', c => { S.config = c; render(); });
 hub.on('places:update', p => { S.places = p; for (const el of $$('#plist .prow, #rrows .rrow')) el._html = null; render(); });
+hub.on('icons:custom', m => { S.customIcons = m || {}; for (const el of $$('#plist .prow, #rrows .rrow')) el._html = null; render(); });
 hub.on('rojo:projects', list => { S.rojo = new Map(list.map(r => [r.key, r])); render(); });
 hub.on('rojo:serve', ({ key, serve }) => { const r = S.rojo.get(key); if (r) { r.serve = serve; render(); } });
 hub.on('rojo:log', ({ key, line }) => {
@@ -1532,7 +1659,7 @@ hub.on('rojo:log', ({ key, line }) => {
 async function refreshSetup() { try { S.setup = await hub.invoke('setup:status'); render(); } catch { /* ignore */ } }
 (async function init() {
   const d = await hub.invoke('app:init');
-  S.paths = d.paths; S.settings = d.settings; S.config = d.config; S.autosync = d.autosync; S.scanning = d.scanning; S.places = d.places || {};
+  S.paths = d.paths; S.settings = d.settings; S.config = d.config; S.autosync = d.autosync; S.scanning = d.scanning; S.places = d.places || {}; S.customIcons = d.customIcons || {};
   if (d.projects.length) S.projects = new Map(d.projects.map(p => [p.name, p]));
   S.rojo = new Map(d.rojo.map(r => [r.key, r]));
   S.log = d.log; indexLog();
