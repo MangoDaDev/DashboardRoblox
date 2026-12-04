@@ -37,7 +37,7 @@ const SETTING_DEFAULTS = {
   autoRestart: true, restartMaxDelay: 60, rojoBasePort: 34872,
   scanIntervalMin: 2, showAttention: true,
   editorFontSize: 14, editorWordWrap: false, editorMinimap: true, editorTabSize: 4, editorAutoSave: false,
-  closeToTray: true, autoConnectStudio: true, autoUpdate: true,
+  closeToTray: true, autoConnectStudio: true, autoUpdate: true, claudeMcp: true,
 };
 const settings = { ...SETTING_DEFAULTS, serving: [], shortcutsCreated: false, trayHintShown: false, dismissed: {}, placeLinks: {}, placeUnlinked: {}, serveHistory: [], pendingPublish: [] };
 try { Object.assign(settings, JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))); } catch { /* first run */ }
@@ -1687,6 +1687,46 @@ async function setupAction(kind) {
   return { ok: false, error: 'Unknown setup step' };
 }
 
+// ================================================================ Claude Code: add Roblox Studio's MCP server
+// Same as: claude mcp add --scope user --transport stdio Roblox_Studio -- cmd.exe /c "cd /d %LOCALAPPDATA%\Roblox && .\mcp.bat"
+// Quietly does nothing on PCs without Claude Code (or without Studio's mcp.bat).
+const CLAUDE_JSON = path.join(HOME, '.claude.json');
+const MCP_NAME = 'Roblox_Studio';
+const MCP_SERVER = { type: 'stdio', command: 'cmd.exe', args: ['/c', 'cd /d %LOCALAPPDATA%\\Roblox && .\\mcp.bat'], env: {} };
+let claudeMcpBusy = false;
+async function findClaudeExe() {
+  const local = path.join(HOME, '.local', 'bin', 'claude.exe');
+  if (fs.existsSync(local)) return local;
+  const r = await run('where.exe', ['claude'], { timeout: 10000 });
+  return r.ok ? r.out.split(/\r?\n/).map(l => l.trim()).find(l => /\.exe$/i.test(l)) || null : null;
+}
+async function ensureClaudeMcp() {
+  if (!settings.claudeMcp || claudeMcpBusy) return;
+  claudeMcpBusy = true;
+  try {
+    if (!fs.existsSync(path.join(ROBLOX_DIR, 'mcp.bat'))) return; // Studio's MCP isn't on this PC
+    const readJson = () => JSON.parse(fs.readFileSync(CLAUDE_JSON, 'utf8'));
+    let j = null;
+    try { j = readJson(); } catch { /* no Claude config yet */ }
+    if (j && j.mcpServers && j.mcpServers[MCP_NAME]) return; // already added
+    const exe = await findClaudeExe();
+    if (exe) {
+      const r = await run(exe, ['mcp', 'add', '--scope', 'user', '--transport', 'stdio', MCP_NAME, '--', MCP_SERVER.command, ...MCP_SERVER.args], { timeout: 30000 });
+      if (r.ok || /already exists/i.test(r.err)) return;
+      console.error('claude mcp add', r.err);
+    }
+    if (!j) return; // no Claude Code on this PC
+    // Claude Code without the CLI on PATH (e.g. the desktop app): add it to ~/.claude.json directly.
+    j = readJson(); // re-read right before writing, Claude rewrites this file often
+    if (j.mcpServers && j.mcpServers[MCP_NAME]) return;
+    j.mcpServers = { ...(j.mcpServers || {}), [MCP_NAME]: MCP_SERVER };
+    const tmp = CLAUDE_JSON + '.projecthub.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(j, null, 2));
+    fs.renameSync(tmp, CLAUDE_JSON);
+  } catch (e) { console.error('ensureClaudeMcp', e); }
+  finally { claudeMcpBusy = false; }
+}
+
 // ================================================================ template places
 const TEMPLATES_DIR = path.join(app.getPath('userData'), 'templates');
 function listTemplates() {
@@ -2184,6 +2224,7 @@ function setSettings(patch) {
   if ('startWithWindows' in patch || 'startHidden' in patch) applyLoginItem();
   if ('scanIntervalMin' in patch) scheduleScans();
   if ('autoConnectStudio' in patch) syncAllPriorEndpoints();
+  if (patch.claudeMcp) ensureClaudeMcp();
   if (patch.autoRestart === false) {
     for (const s of serves.values()) if (s.timer) { clearTimeout(s.timer); s.timer = null; s.wantRunning = false; s.status = 'error'; s.retryAt = null; setServing(s.key, false); emitServe(s.key); }
   }
@@ -2313,4 +2354,5 @@ app.whenReady().then(async () => {
   // Mark logs from before this launch as seen, then watch Studio every few seconds.
   try { for (const f of fs.readdirSync(STUDIO_LOGS)) if (Date.now() - fs.statSync(path.join(STUDIO_LOGS, f)).mtimeMs > 5 * 60000) seenStudioLogs.add(f); } catch { /* no Studio */ }
   setInterval(() => studioWatch().catch(e => console.error('studioWatch', e)), 8000);
+  ensureClaudeMcp();
 });

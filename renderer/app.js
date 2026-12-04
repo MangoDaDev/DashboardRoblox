@@ -899,6 +899,7 @@ VIEWS.settings = {
       </div>
       <div class="card"><h2>Rojo ${ic('server', 15)}</h2>
         ${tg('setting', 'autoConnectStudio', 'Auto-connect Rojo when I open a game in Studio', 'While Project Hub is open, opening one of your linked games in Studio (from anywhere) starts its Rojo and connects. Off = you press Connect yourself.', s.autoConnectStudio !== false)}
+        ${tg('setting', 'claudeMcp', 'Add Roblox Studio to Claude Code', 'If Claude Code is on this PC, adds Studio\'s MCP server (Roblox_Studio) to it so Claude can work in Studio. Does nothing if you don\'t have Claude Code.', s.claudeMcp !== false)}
         ${tg('setting', 'autoRestart', 'Auto re-serve', 'If a Rojo serve crashes or fails to start, keep trying again.', s.autoRestart)}
         ${num('setting', 'restartMaxDelay', 'Longest wait between retries', 'Retries wait 2s, then 4s, 8s… up to this.', s.restartMaxDelay, 2, 600, 'sec')}
         ${num('setting', 'rojoBasePort', 'First port for "Give each a free port"', 'New ports are handed out from here upward.', s.rojoBasePort, 1024, 65000, '')}
