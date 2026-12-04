@@ -852,7 +852,7 @@ VIEWS.settings = {
           <button class="btn sm" data-action="sync" data-k="${paused ? 'resume' : 'pause'}">${paused ? 'Resume' : 'Pause'}</button></h2>
         ${num('config', 'intervalMinutes', 'Sync every', 'How often AutoSync commits, pulls and pushes everything. 5 to 1440 minutes.', c.intervalMinutes, 5, 1440, 'min')}
         ${tg('config', 'runAtLogon', 'Sync when I sign in', 'Runs one minute after you log in to Windows, to push anything left from last time.', c.runAtLogon)}
-        ${tg('config', 'shutdownSync', 'Commit before shutdown', 'When Windows shuts down or restarts, commit and push everything first.', c.shutdownSync)}
+        ${tg('config', 'shutdownSync', 'Commit before shutdown', 'When you shut down, restart or sign out, Project Hub holds Windows on its "preventing shutdown" screen until everything is committed and pushed (at most 8 minutes), then carries on by itself.', c.shutdownSync)}
         ${tg('config', 'pull', 'Pull from GitHub', 'Bring in changes made on other PCs or on GitHub before pushing.', c.pull)}
         ${tg('config', 'push', 'Push to GitHub', 'Back up commits to GitHub. Off = commits stay on this PC only.', c.push)}
         ${tg('config', 'cloneNew', 'Download new GitHub repos', `New repos on your GitHub account (${esc(c.githubUser)}) appear in your projects folder automatically.`, c.cloneNew)}

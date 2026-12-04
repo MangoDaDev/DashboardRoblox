@@ -1,4 +1,4 @@
-# AutoSync-Version: 4
+# AutoSync-Version: 5
 # AutoSync - commits, pulls and pushes every git repo in your projects folder,
 # and clones any GitHub repo you own that isn't in the folder yet.
 #
@@ -63,17 +63,30 @@ try {
 
 # ---- one run at a time. The lock is refreshed after every project ("heartbeat"), so it only counts as
 # stale when a run has made no progress for 30 minutes; then that stuck run is stopped and we take over.
+$label = if ($Shutdown) { "shutdown" } elseif ($Mode -ne "full") { $Mode } elseif ($Only) { "project" } else { "full" }
+$LockText = "$PID $label"
 if (Test-Path $LockFile) {
     $age = (Get-Date) - (Get-Item $LockFile).LastWriteTime
-    $oldPid = 0; [void][int]::TryParse((Get-Content $LockFile -ErrorAction SilentlyContinue | Select-Object -First 1), [ref]$oldPid)
+    $parts = "$(Get-Content $LockFile -ErrorAction SilentlyContinue | Select-Object -First 1)" -split ' '
+    $oldPid = 0; [void][int]::TryParse($parts[0], [ref]$oldPid)
+    $oldLabel = if ($parts.Count -gt 1) { $parts[1] } else { "" }
     $oldAlive = $oldPid -and $oldPid -ne $PID -and (Get-Process -Id $oldPid -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'powershell|pwsh' })
-    if ($oldAlive -and $age -lt [TimeSpan]::FromMinutes(30)) {
-        if (-not $Shutdown) { exit 0 }   # another sync is running fine; the shutdown sync goes ahead regardless
+    if ($oldAlive -and $Shutdown) {
+        # Project Hub and the shutdown task can both start a shutdown sync; one is enough.
+        # If the other run IS a shutdown sync, wait for it to finish so whoever started us knows it's done.
+        if ($oldLabel -eq "shutdown") {
+            for ($i = 0; $i -lt 96 -and (Get-Process -Id $oldPid -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 5 }
+            exit 0
+        }
+        # A normal sync is mid-way: let it finish (up to 4 minutes), then do the shutdown sync.
+        for ($i = 0; $i -lt 48 -and (Get-Process -Id $oldPid -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 5 }
+    } elseif ($oldAlive -and $age -lt [TimeSpan]::FromMinutes(30)) {
+        exit 0   # another sync is running fine
     } elseif ($oldAlive) {
         try { Stop-Process -Id $oldPid -Force -ErrorAction Stop; Write-Log "[autosync] stopped a stuck sync that made no progress for 30 minutes" } catch { }
     }
 }
-Set-Content $LockFile $PID
+Set-Content $LockFile $LockText
 
 # ---- find git and gh once
 $GitExe = (Get-Command git -ErrorAction SilentlyContinue).Source
@@ -125,7 +138,7 @@ function Invoke-GitNet($repo, [string[]]$gitArgs) {
 function Short($s) { ("$s" -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join " " }
 
 try {
-    $label = if ($Shutdown) { "shutdown" } elseif ($Mode -ne "full") { $Mode } elseif ($Only) { "project" } else { "full" }
+
     Write-Log "---- sync start ($label) ----"
     if (-not $GitExe) { Write-Log "[autosync] STOPPED: git is not installed or can't be found"; return }
     if (-not (Test-Path $ProjectsDir)) { New-Item -ItemType Directory -Path $ProjectsDir -Force | Out-Null }
@@ -140,7 +153,7 @@ try {
         $repo = $dir.FullName
         $name = $dir.Name
         if (-not (Test-Path (Join-Path $repo ".git"))) { continue }
-        Set-Content $LockFile $PID   # heartbeat: this run is still making progress
+        Set-Content $LockFile $LockText   # heartbeat: this run is still making progress
 
         try {
             # Leave git worktrees alone (tools/other sessions use them for in-progress work)
@@ -240,7 +253,7 @@ try {
 
     # 4. Clone GitHub repos you own that aren't in the folder yet (needs: gh auth login)
     if ($doClone) {
-        Set-Content $LockFile $PID
+        Set-Content $LockFile $LockText
         if ($GhExe) {
             $ghArgs = @("repo", "list")
             if ($cfg.githubUser) { $ghArgs += $cfg.githubUser }
@@ -253,7 +266,7 @@ try {
                     if ($Exclude -contains $r.name.ToLower()) { continue }
                     $target = Join-Path $ProjectsDir $r.name
                     if (Test-Path $target) { Write-Log "[clone] SKIPPED $($r.name): folder already exists"; continue }
-                    Set-Content $LockFile $PID
+                    Set-Content $LockFile $LockText
                     $cl = Invoke-Proc $GitExe @("clone", "$($r.url).git", $target) 3600
                     if ($cl.Ok) { Write-Log "[clone] cloned new repo $($r.name)" } else { Write-Log "[clone] FAILED $($r.name): $(Short $cl.All)" }
                 }
@@ -273,5 +286,5 @@ catch {
 }
 finally {
     $mine = (Get-Content $LockFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ("$mine" -eq "$PID") { Remove-Item $LockFile -ErrorAction SilentlyContinue }
+    if (("$mine" -split " ")[0] -eq "$PID") { Remove-Item $LockFile -ErrorAction SilentlyContinue }
 }

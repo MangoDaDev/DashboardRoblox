@@ -1658,6 +1658,15 @@ function openTerminal(p) {
 let updater = null;
 let updateState = { state: app.isPackaged ? 'idle' : 'dev' };
 function setUpdate(patch) { updateState = { ...updateState, ...patch }; send('update:status', updateState); }
+// If you're logged in to the GitHub CLI, check for updates with that login. This keeps updates working
+// even if the DashboardRoblox repo is made private. Without a login it uses the public download.
+async function useGitHubLogin() {
+  if (!updater) return;
+  const r = await run(findGh(), ['auth', 'token'], { timeout: 10000 });
+  const token = r.ok ? r.out.trim() : '';
+  if (token) updater.setFeedURL({ provider: 'github', owner: 'MangoDaDev', repo: 'DashboardRoblox', private: true, token });
+  else updater.setFeedURL({ provider: 'github', owner: 'MangoDaDev', repo: 'DashboardRoblox' });
+}
 function initUpdater() {
   if (!app.isPackaged) return;
   try { updater = require('electron-updater').autoUpdater; } catch (e) { console.error('updater', e); return; }
@@ -1672,13 +1681,17 @@ function initUpdater() {
     notify('app', `Project Hub ${i.version} is ready`, 'Restart Project Hub to update. It also updates by itself the next time you quit.');
   });
   updater.on('error', e => setUpdate({ state: 'error', error: String((e && e.message) || e).split('\n')[0] }));
-  const check = () => { if (settings.autoUpdate && updateState.state !== 'ready' && updateState.state !== 'downloading') updater.checkForUpdates().catch(() => {}); };
+  const check = async () => {
+    if (!settings.autoUpdate || updateState.state === 'ready' || updateState.state === 'downloading') return;
+    await useGitHubLogin();
+    updater.checkForUpdates().catch(() => {});
+  };
   setTimeout(check, 20000);
   setInterval(check, 3 * 3600 * 1000);
 }
 async function checkUpdates() {
   if (!updater) return { ok: false, error: 'Updates only work in the installed app' };
-  try { await updater.checkForUpdates(); return { ok: true }; } catch (e) { return { ok: false, error: String(e.message || e).split('\n')[0] }; }
+  try { await useGitHubLogin(); await updater.checkForUpdates(); return { ok: true }; } catch (e) { return { ok: false, error: String(e.message || e).split('\n')[0] }; }
 }
 function installUpdate() {
   if (!updater || updateState.state !== 'ready') return { ok: false, error: 'No update is ready yet' };
@@ -1688,6 +1701,39 @@ function installUpdate() {
   try { fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2)); } catch { /* ignore */ }
   setImmediate(() => updater.quitAndInstall(true, true)); // silent install, reopen afterwards
   return { ok: true };
+}
+
+// ================================================================ hold shutdown until everything is committed and pushed
+// When Windows starts shutting down / restarting / signing out, Project Hub asks it to wait (Windows shows
+// "Project Hub is preventing shutdown"), runs the final commit-and-push, then carries on with what you chose.
+// If Project Hub isn't running, the "AutoSync Shutdown" task still does a best-effort sync.
+const shutdownSync = { running: false, done: false };
+function onSessionEnding(e) {
+  if (!config.shutdownSync || shutdownSync.done) return;
+  const reasons = (e && e.reasons) || [];
+  if (reasons.includes('critical')) return; // emergency shutdowns can't wait
+  e.preventDefault();
+  if (shutdownSync.running) return;
+  shutdownSync.running = true;
+  finalSyncThenContinue(reasons.includes('logoff') && !reasons.includes('shutdown'));
+}
+async function finalSyncThenContinue(logoff) {
+  // Shut down or restart? Windows records the choice as event 1074 when you press the button.
+  const kindP = psRun("$e=Get-WinEvent -FilterHashtable @{LogName='System';Id=1074} -MaxEvents 1 -ErrorAction SilentlyContinue; if($e -and ((Get-Date)-$e.TimeCreated).TotalMinutes -lt 10 -and $e.Message -match 'restart'){'restart'}else{'shutdown'}", 15000);
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT, '-Shutdown'], { windowsHide: true, stdio: 'ignore' });
+  await new Promise(res => {
+    const t = setTimeout(() => { try { child.kill(); } catch { /* gone */ } res(); }, 8 * 60 * 1000); // never hold Windows for more than 8 minutes
+    child.on('exit', () => { clearTimeout(t); res(); });
+    child.on('error', () => { clearTimeout(t); res(); });
+  });
+  const kind = ((await kindP).out || '').trim();
+  shutdownSync.done = true;
+  quitting = true;
+  for (const s of serves.values()) { if (s.timer) clearTimeout(s.timer); if (s.proc) { endServeRecord(s); s.proc.kill(); } }
+  clearTimeout(saveTimer);
+  try { fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2)); } catch { /* ignore */ }
+  const args = logoff ? ['/l'] : kind === 'restart' ? ['/r', '/t', '0'] : ['/s', '/t', '0'];
+  spawn('shutdown.exe', args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
 }
 
 // ================================================================ window / tray
@@ -1706,6 +1752,7 @@ function createWindow(show) {
   win.once('ready-to-show', () => { if (show) win.show(); });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', e => e.preventDefault());
+  win.on('query-session-end', onSessionEnding);
   win.on('close', e => {
     if (quitting) return;
     if (!settings.closeToTray) { quitApp(); return; }

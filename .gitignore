@@ -1,3 +1,14 @@
 node_modules/
 dist/
 *.log
+
+# never commit secrets or personal settings
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*secret*
+*.local.json
+.npmrc
