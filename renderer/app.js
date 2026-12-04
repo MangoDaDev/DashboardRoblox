@@ -234,6 +234,9 @@ const problemSig = probs => probs.map(e => `${e.kind}:${e.text}`).sort().join('|
 function problemLabel(e) {
   if (e.kind === 'conflict') return 'Conflict';
   if (e.kind === 'push') return 'Push failed';
+  if (e.kind === 'pull') return 'Pull failed';
+  if (e.kind === 'stopped') return 'Sync stopped';
+  if (e.kind === 'error') return 'Error';
   if (e.kind === 'commit') return e.level === 'error' ? 'Commit failed' : 'Big file skipped';
   if (e.kind === 'clone') return e.level === 'error' ? 'Clone failed' : 'Not linked to GitHub';
   if (e.kind === 'skip') return 'Skipped';
@@ -351,10 +354,12 @@ function renderSync() {
     if (a.busy) { dot = 'info pulse'; label = 'Syncing now…'; }
     else if (a.state === 'Disabled') { dot = 'warn'; label = 'AutoSync paused'; }
     else if (a.state === 'Missing') { dot = 'error'; label = 'AutoSync not set up'; }
+    else if (a.stalled) { dot = 'error'; label = 'AutoSync is stuck'; }
     else { dot = 'ok'; label = `AutoSync every ${S.config.intervalMinutes || 30}m`; }
   }
   const { start, problems } = lastRunInfo();
   const meta = [];
+  if (a && a.stalled) meta.push(`<span style="color:var(--red)">No sync has finished since <span data-ago="${a.stalled.since}"></span>. Press Sync all.</span>`);
   if (a && a.next && a.state === 'Ready' && !a.busy) meta.push(`<span>Next sync in <b data-until="${a.next}"></b></span>`);
   if (start) meta.push(`<span>Last sync <span data-ago="${start.time}"></span>${problems ? ` · <span style="color:var(--red)">${problems} problem${problems > 1 ? 's' : ''}</span>` : ''}</span>`);
   const paused = a && a.state === 'Disabled';
@@ -763,7 +768,7 @@ VIEWS.activity = {
     setHTML($('#runs'), activityHtml());
   },
 };
-const ENTRY_ICON = { commit: 'commit', pull: 'pull', push: 'push', clone: 'copy', conflict: 'alert', skip: 'alert', restore: 'undo' };
+const ENTRY_ICON = { commit: 'commit', pull: 'pull', push: 'push', clone: 'copy', conflict: 'alert', skip: 'alert', restore: 'undo', repair: 'zap', stopped: 'stop', error: 'x' };
 function activityHtml() {
   const f = S.afilter;
   const match = e => f === 'all' || (f === 'problems' ? (e.level === 'error' || e.level === 'warn') : e.kind === f);

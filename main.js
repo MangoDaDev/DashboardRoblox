@@ -283,7 +283,18 @@ function makeEntry(ts, msg) {
   else if ((m = t.match(/^pushed (\d+) commit/))) { e.kind = 'push'; e.level = 'ok'; t = `Pushed ${m[1]} commit${m[1] === '1' ? '' : 's'}`; }
   else if ((m = t.match(/^pushed new branch (.+)/))) { e.kind = 'push'; e.level = 'ok'; t = `Pushed new branch ${m[1]}`; }
   else if ((m = t.match(/^restored (.+)$/))) { e.kind = 'restore'; e.level = 'ok'; t = `Restored ${m[1]}`; }
-  else if ((m = t.match(/^PULL CONFLICT.*?Fix by hand\.(.*)$/))) { e.kind = 'conflict'; e.level = 'error'; t = 'Pull conflict: not pushed, fix by hand'; tail(m[1]); }
+  else if ((m = t.match(/^PULL CONFLICT.*?Fix by hand\.(.*)$/))) {
+    const bk = (t.match(/backed up on GitHub branch (\S+)/) || [])[1];
+    e.kind = 'conflict'; e.level = 'error';
+    t = bk ? `Pull conflict: your commits are safe on GitHub branch ${bk}, but need merging by hand` : 'Pull conflict: not pushed, fix by hand';
+    tail(m[1]);
+  }
+  else if ((m = t.match(/^PULL FAILED \(will retry next sync\): (.*)$/))) { e.kind = 'pull'; e.level = 'warn'; t = 'Pull failed, will retry next sync'; tail(m[1]); }
+  else if (/^cleared a leftover git lock file/.test(t)) { e.kind = 'repair'; e.level = 'info'; t = 'Cleared a leftover git lock file'; }
+  else if ((m = t.match(/^STOPPED: (.*)$/))) { e.kind = 'stopped'; e.level = 'error'; t = m[1]; }
+  else if ((m = t.match(/^ERROR: (.*)$/))) { e.kind = 'error'; e.level = 'error'; t = 'Error: ' + m[1]; }
+  else if (/^stopped a stuck sync/.test(t)) { e.kind = 'repair'; e.level = 'warn'; t = 'Stopped a stuck sync and took over'; }
+  else if ((m = t.match(/^SKIPPED: (git .*)$/))) { e.kind = 'skip'; e.level = 'warn'; t = 'Skipped: ' + m[1]; }
   else if ((m = t.match(/^PUSH FAILED: (.*)$/))) { e.kind = 'push'; e.level = 'error'; t = 'Push failed'; tail(m[1]); }
   else if ((m = t.match(/^COMMIT FAILED: (.*)$/))) { e.kind = 'commit'; e.level = 'error'; t = 'Commit failed'; tail(m[1]); }
   else if ((m = t.match(/^NOT COMMITTED \(too big, (\d+) MB\): (.*)$/))) { e.kind = 'commit'; e.level = 'warn'; t = `Skipped big file (${m[1]} MB): ${m[2]}`; }
@@ -338,6 +349,16 @@ async function refreshAutosync() {
       busy: fs.existsSync(LOCK_FILE) || main.State === 'Running',
       tasks: tasks.map(t => ({ name: t.Name, state: t.State, next: t.Next ? Date.parse(t.Next) : null, last: t.Last ? Date.parse(t.Last) : null, result: t.Result })),
     };
+    // Watchdog: AutoSync is switched on but hasn't finished a sync for 3 intervals (at least an hour).
+    const lastDone = [...logEntries].reverse().find(e => e.kind === 'done');
+    const limit = Math.max(3 * (Number(config.intervalMinutes) || 30), 60) * 60000;
+    const on = !['Disabled', 'Missing'].includes(autosyncState.state);
+    const since = lastDone ? lastDone.time : null;
+    autosyncState.stalled = on && since && Date.now() - since > limit ? { since } : null;
+    if (autosyncState.stalled && settings.stallNotified !== since) {
+      settings.stallNotified = since; saveSettings();
+      notify('sync', 'AutoSync has stopped finishing syncs', `The last completed sync was ${new Date(since).toLocaleString()}. Open Project Hub and press Sync all, or check Activity.`);
+    }
     send('autosync:status', autosyncState);
     updateTray();
   } catch (e) { console.error('autosync parse', e, res.out); }
@@ -1312,7 +1333,7 @@ function taskXml(args, triggers) {
   <RegistrationInfo><Description>AutoSync for your Roblox projects (managed by Project Hub)</Description></RegistrationInfo>
   <Triggers>${triggers.replace(/__USER__/g, x(user))}</Triggers>
   <Principals><Principal id="Author"><UserId>${x(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
-  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT20M</ExecutionTimeLimit><Priority>7</Priority></Settings>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT2H</ExecutionTimeLimit><Priority>7</Priority></Settings>
   <Actions Context="Author"><Exec><Command>C:\\Windows\\System32\\conhost.exe</Command><Arguments>--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${x(SCRIPT)}" ${args}</Arguments></Exec></Actions>
 </Task>`;
 }
@@ -1340,6 +1361,8 @@ async function ensureAutoSync() {
     if (!fs.existsSync(config.projectsDir)) fs.mkdirSync(config.projectsDir, { recursive: true });
     const r = await psRun("if(Get-ScheduledTask -TaskName 'AutoSync' -ErrorAction SilentlyContinue){'yes'}else{'no'}");
     if (r.out.trim() === 'no') await registerTasks();
+    // Older installs used a 20-minute limit, which cut long syncs off mid-way. Make sure it's 2 hours.
+    else await psRun("foreach($n in 'AutoSync','AutoSync Shutdown'){ $t=Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue; if($t -and $t.Settings.ExecutionTimeLimit -ne 'PT2H'){ $t.Settings.ExecutionTimeLimit='PT2H'; Set-ScheduledTask -InputObject $t | Out-Null } }");
   } catch (e) { console.error('ensureAutoSync', e); }
 }
 async function ghUser() {

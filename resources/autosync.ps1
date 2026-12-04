@@ -8,11 +8,20 @@
 #   autosync.ps1 -Mode commit    only commit (no pull/push/clone)
 #   autosync.ps1 -Mode pull      only pull (no commit/push/clone)
 #
+# Built to keep going on its own:
+#   - every git command has a time limit, so one stuck push can't freeze the run
+#   - git output is read straight from the process (works even if the hidden console is gone)
+#   - each project is isolated: an error in one never stops the others
+#   - stale lock files from crashed runs are cleaned up automatically
+#   - network steps (pull/push) retry once
+#   - on a pull conflict your commits are still pushed to a backup branch, so they're safe on GitHub
+#
 # Settings: config.json next to this script (Project Hub edits it for you).
 # Log:      autosync.log next to this script.
 
 param([switch]$Shutdown, [string]$Only = "", [ValidateSet("full", "commit", "pull")][string]$Mode = "full")
 
+$ErrorActionPreference = "Continue"
 $LogFile    = Join-Path $PSScriptRoot "autosync.log"
 $LockFile   = Join-Path $PSScriptRoot "autosync.lock"
 $ConfigFile = Join-Path $PSScriptRoot "config.json"
@@ -35,151 +44,221 @@ if (Test-Path $ConfigFile) {
     } catch { }
 }
 $ProjectsDir = $cfg.projectsDir
-if (-not (Test-Path $ProjectsDir)) { New-Item -ItemType Directory -Path $ProjectsDir -Force | Out-Null }
 $Exclude = @($cfg.exclude | ForEach-Object { "$_".ToLower() })
 
 function Write-Log($msg) {
     $line = "{0}  {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $msg
-    Add-Content -Path $LogFile -Value $line -Encoding utf8
+    for ($i = 0; $i -lt 5; $i++) {   # the app may be reading the log at the same moment
+        try { [System.IO.File]::AppendAllText($LogFile, $line + "`r`n", [System.Text.Encoding]::UTF8); return } catch { Start-Sleep -Milliseconds 200 }
+    }
 }
 
-# Keep the log from growing forever (keep last 2000 lines)
-if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 500KB) {
-    $tail = Get-Content $LogFile -Tail 2000
-    Set-Content $LogFile $tail -Encoding utf8
-}
+# Keep the log from growing forever (keep last 3000 lines)
+try {
+    if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 800KB) {
+        $tail = Get-Content $LogFile -Tail 3000
+        Set-Content $LogFile $tail -Encoding utf8
+    }
+} catch { }
 
-# Only one run at a time. The lock is refreshed after every project, so it only counts as stale
-# (a crashed run) when nothing has happened for 30 minutes, even if a sync runs much longer than that.
+# ---- one run at a time. The lock is refreshed after every project ("heartbeat"), so it only counts as
+# stale when a run has made no progress for 30 minutes; then that stuck run is stopped and we take over.
 if (Test-Path $LockFile) {
-    if ((Get-Date) - (Get-Item $LockFile).LastWriteTime -lt [TimeSpan]::FromMinutes(30)) {
-        if (-not $Shutdown) { exit 0 }   # shutdown run goes ahead regardless
+    $age = (Get-Date) - (Get-Item $LockFile).LastWriteTime
+    $oldPid = 0; [void][int]::TryParse((Get-Content $LockFile -ErrorAction SilentlyContinue | Select-Object -First 1), [ref]$oldPid)
+    $oldAlive = $oldPid -and $oldPid -ne $PID -and (Get-Process -Id $oldPid -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'powershell|pwsh' })
+    if ($oldAlive -and $age -lt [TimeSpan]::FromMinutes(30)) {
+        if (-not $Shutdown) { exit 0 }   # another sync is running fine; the shutdown sync goes ahead regardless
+    } elseif ($oldAlive) {
+        try { Stop-Process -Id $oldPid -Force -ErrorAction Stop; Write-Log "[autosync] stopped a stuck sync that made no progress for 30 minutes" } catch { }
     }
 }
 Set-Content $LockFile $PID
 
-$env:GIT_TERMINAL_PROMPT = "0"   # never hang waiting for a password prompt
-
-function Invoke-Git($repo, [string[]]$gitArgs) {
-    $out = & git -C $repo @gitArgs 2>&1 | ForEach-Object { "$_" } | Out-String
-    return @{ Ok = ($LASTEXITCODE -eq 0); Out = $out.Trim() }
+# ---- find git and gh once
+$GitExe = (Get-Command git -ErrorAction SilentlyContinue).Source
+if (-not $GitExe) {
+    $GitExe = @("$env:LOCALAPPDATA\Programs\Git\cmd\git.exe", "$env:ProgramFiles\Git\cmd\git.exe", "${env:ProgramFiles(x86)}\Git\cmd\git.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
+$GhExe = (Get-Command gh -ErrorAction SilentlyContinue).Source
+if (-not $GhExe -and (Test-Path "$env:ProgramFiles\GitHub CLI\gh.exe")) { $GhExe = "$env:ProgramFiles\GitHub CLI\gh.exe" }
+
+# Runs a program with a time limit and reads its output directly (no console needed).
+function Invoke-Proc([string]$exe, [string[]]$argv, [int]$TimeoutSec = 300) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = ($argv | ForEach-Object {
+        $a = "$_"
+        if ($a -eq "") { '""' }
+        elseif ($a -notmatch '[\s"]') { $a }
+        else { '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
+    }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $psi.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0"   # never wait for a password prompt
+    $psi.EnvironmentVariables["GCM_INTERACTIVE"] = "never"
+    try { $p = [System.Diagnostics.Process]::Start($psi) } catch { return @{ Ok = $false; Out = ""; Err = "could not start $exe"; All = "could not start $exe" } }
+    $o = $p.StandardOutput.ReadToEndAsync()
+    $e = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        try { $p.Kill() } catch { }
+        return @{ Ok = $false; Out = ""; Err = "timed out after $TimeoutSec seconds"; All = "timed out after $TimeoutSec seconds"; TimedOut = $true }
+    }
+    $p.WaitForExit()
+    $out = $o.Result.Trim(); $err = $e.Result.Trim()
+    return @{ Ok = ($p.ExitCode -eq 0); Out = $out; Err = $err; All = ("$out`n$err").Trim() }
+}
+function Invoke-Git($repo, [string[]]$gitArgs, [int]$TimeoutSec = 300) { Invoke-Proc $GitExe (@("-C", $repo) + $gitArgs) $TimeoutSec }
+# Network steps get one retry after a short wait.
+function Invoke-GitNet($repo, [string[]]$gitArgs) {
+    $r = Invoke-Git $repo $gitArgs 900
+    if (-not $r.Ok -and $r.All -notmatch 'CONFLICT|could not apply|rejected|non-fast-forward') {
+        Start-Sleep -Seconds 20
+        $r = Invoke-Git $repo $gitArgs 900
+    }
+    return $r
+}
+function Short($s) { ("$s" -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join " " }
 
 try {
     $label = if ($Shutdown) { "shutdown" } elseif ($Mode -ne "full") { $Mode } elseif ($Only) { "project" } else { "full" }
     Write-Log "---- sync start ($label) ----"
+    if (-not $GitExe) { Write-Log "[autosync] STOPPED: git is not installed or can't be found"; return }
+    if (-not (Test-Path $ProjectsDir)) { New-Item -ItemType Directory -Path $ProjectsDir -Force | Out-Null }
     $doCommit = $Mode -ne "pull"
     $doPull   = ($Mode -ne "commit") -and -not $Shutdown -and $cfg.pull
     $doPush   = ($Mode -eq "full") -and $cfg.push
     $doClone  = ($Mode -eq "full") -and -not $Shutdown -and -not $Only -and $cfg.cloneNew
     $knownRemotes = @{}
+    $machine = ($env:COMPUTERNAME -replace '[^A-Za-z0-9-]', '').ToLower()
 
     foreach ($dir in Get-ChildItem $ProjectsDir -Directory) {
         $repo = $dir.FullName
         $name = $dir.Name
         if (-not (Test-Path (Join-Path $repo ".git"))) { continue }
-        Set-Content $LockFile $PID   # heartbeat: this run is still alive
+        Set-Content $LockFile $PID   # heartbeat: this run is still making progress
 
-        # If git itself stops answering (e.g. the run's hidden console was closed), stop cleanly
-        # instead of mislabelling every remaining project.
-        if (-not (Invoke-Git $repo @("--version")).Out) {
-            Write-Log "[$name] STOPPED: git stopped responding, the rest of this sync was skipped. The next sync will retry."
-            break
-        }
+        try {
+            # Leave git worktrees alone (tools/other sessions use them for in-progress work)
+            $gd = Invoke-Git $repo @("rev-parse", "--git-dir")
+            if (-not $gd.Ok) { Write-Log "[$name] SKIPPED: git could not read this repo ($(Short $gd.All))"; continue }
+            if ($gd.Out -match "/worktrees/") { continue }
 
-        # Leave git worktrees alone (tools/other sessions use them for in-progress work)
-        if ((Invoke-Git $repo @("rev-parse", "--git-dir")).Out -match "/worktrees/") { continue }
+            $rr = Invoke-Git $repo @("remote", "get-url", "origin")
+            $remote = if ($rr.Ok) { $rr.Out } else { "" }
+            if ($remote -match "github\.com[/:]([^/]+)/(.+?)(\.git)?$") { $knownRemotes[$Matches[2].ToLower()] = $true }
 
-        $rr = Invoke-Git $repo @("remote", "get-url", "origin")
-        $remote = if ($rr.Ok) { $rr.Out } else { "" }
-        if ($remote -match "github\.com[/:]([^/]+)/(.+?)(\.git)?$") { $knownRemotes[$Matches[2].ToLower()] = $true }
+            if ($Only -and $name -ne $Only) { continue }
+            if ($Exclude -contains $name.ToLower()) { continue }
 
-        if ($Only -and $name -ne $Only) { continue }
-        if ($Exclude -contains $name.ToLower()) { continue }
+            $gitDir = (Resolve-Path (Join-Path $repo $gd.Out)).Path
 
-        # Skip repos that are mid-merge/rebase or on a detached HEAD
-        $gitDir = (Resolve-Path (Join-Path $repo (Invoke-Git $repo @("rev-parse", "--git-dir")).Out)).Path
-        if ((Test-Path "$gitDir\MERGE_HEAD") -or (Test-Path "$gitDir\rebase-merge") -or (Test-Path "$gitDir\rebase-apply")) {
-            Write-Log "[$name] SKIPPED: merge/rebase in progress - fix by hand"
-            continue
-        }
-        # Only call it "detached" when git positively says so ("HEAD"); an empty answer means git failed.
-        $head = Invoke-Git $repo @("rev-parse", "--abbrev-ref", "HEAD")
-        if ($head.Ok -and $head.Out -eq "HEAD") { Write-Log "[$name] SKIPPED: detached HEAD"; continue }
-        $branch = if ($head.Ok) { $head.Out } else { (Invoke-Git $repo @("branch", "--show-current")).Out }  # brand-new repo with no commits
-        if (-not $branch) { Write-Log "[$name] SKIPPED: git could not read this repo ($($head.Out))"; continue }
-
-        # 1. Commit local changes
-        $status = if ($doCommit) { (Invoke-Git $repo @("status", "--porcelain")).Out } else { "" }
-        if ($status) {
-            Invoke-Git $repo @("add", "-A") | Out-Null
-            # Never commit very big files (GitHub rejects >100 MB, and big pushes time out)
-            $limit = [double]$cfg.maxFileMB * 1MB
-            $staged = (Invoke-Git $repo @("diff", "--cached", "--name-only", "--diff-filter=AM", "-z")).Out -split "`0"
-            foreach ($f in $staged) {
-                if (-not $f) { continue }
-                $full = Join-Path $repo $f
-                if ((Test-Path -LiteralPath $full -PathType Leaf) -and (Get-Item -LiteralPath $full).Length -gt $limit) {
-                    Invoke-Git $repo @("reset", "-q", "--", $f) | Out-Null
-                    Write-Log ("[$name] NOT COMMITTED (too big, {0} MB): $f" -f [int]((Get-Item -LiteralPath $full).Length / 1MB))
-                }
+            # A git lock file left behind by a crash blocks every commit; clear it if it's old.
+            $idxLock = Join-Path $gitDir "index.lock"
+            if ((Test-Path $idxLock) -and ((Get-Date) - (Get-Item $idxLock).LastWriteTime -gt [TimeSpan]::FromMinutes(10))) {
+                Remove-Item $idxLock -Force -ErrorAction SilentlyContinue
+                Write-Log "[$name] cleared a leftover git lock file"
             }
-            if ((Invoke-Git $repo @("diff", "--cached", "--name-only")).Out) {
-                $msg = "{0}: {1}" -f $cfg.commitPrefix, (Get-Date -Format "yyyy-MM-dd HH:mm")
-                $c = Invoke-Git $repo @("commit", "-m", $msg)
-                if ($c.Ok) { Write-Log "[$name] committed" } else { Write-Log "[$name] COMMIT FAILED: $($c.Out)"; continue }
-            }
-        }
 
-        if (-not $remote) { continue }   # local-only repo, nothing more to do
-        if (-not (Invoke-Git $repo @("rev-parse", "--verify", "-q", "HEAD")).Ok) { continue }   # empty repo, nothing to push yet
-
-        # 2. Pull (rebase our local commits on top of GitHub's)
-        $upstream = (Invoke-Git $repo @("rev-parse", "--abbrev-ref", "@{u}")).Ok
-        if ($doPull -and $upstream) {
-            $p = Invoke-Git $repo @("pull", "--rebase", "--autostash")
-            if (-not $p.Ok) {
-                Invoke-Git $repo @("rebase", "--abort") | Out-Null
-                Write-Log "[$name] PULL CONFLICT - left as is, not pushed. Fix by hand. $($p.Out)"
+            if ((Test-Path "$gitDir\MERGE_HEAD") -or (Test-Path "$gitDir\rebase-merge") -or (Test-Path "$gitDir\rebase-apply")) {
+                Write-Log "[$name] SKIPPED: merge/rebase in progress - fix by hand"
                 continue
             }
-            if ($p.Out -notmatch "up to date") { Write-Log "[$name] pulled" }
-        }
+            # Only call it "detached" when git positively says so.
+            $head = Invoke-Git $repo @("rev-parse", "--abbrev-ref", "HEAD")
+            if ($head.Ok -and $head.Out -eq "HEAD") { Write-Log "[$name] SKIPPED: detached HEAD"; continue }
+            $branch = if ($head.Ok) { $head.Out } else { (Invoke-Git $repo @("branch", "--show-current")).Out }   # brand-new repo with no commits
+            if (-not $branch) { Write-Log "[$name] SKIPPED: git could not read this repo ($(Short $head.All))"; continue }
 
-        # 3. Push if we have commits GitHub doesn't
-        if (-not $doPush) { continue }
-        if ($upstream) {
-            $ahead = (Invoke-Git $repo @("rev-list", "--count", "@{u}..HEAD")).Out
-            if ([int]$ahead -gt 0) {
-                $ps = Invoke-Git $repo @("push")
-                if ($ps.Ok) { Write-Log "[$name] pushed $ahead commit(s)" } else { Write-Log "[$name] PUSH FAILED: $($ps.Out)" }
+            # 1. Commit local changes
+            $status = if ($doCommit) { Invoke-Git $repo @("status", "--porcelain") 600 } else { @{ Ok = $true; Out = "" } }
+            if (-not $status.Ok) { Write-Log "[$name] SKIPPED: git status failed ($(Short $status.All))"; continue }
+            if ($status.Out) {
+                $add = Invoke-Git $repo @("add", "-A") 900
+                if (-not $add.Ok) { Write-Log "[$name] COMMIT FAILED: $(Short $add.All)"; continue }
+                # Never commit very big files (GitHub rejects >100 MB, and big pushes time out)
+                $limit = [double]$cfg.maxFileMB * 1MB
+                $staged = (Invoke-Git $repo @("diff", "--cached", "--name-only", "--diff-filter=AM", "-z")).Out -split "`0"
+                foreach ($f in $staged) {
+                    if (-not $f) { continue }
+                    $full = Join-Path $repo $f
+                    if ((Test-Path -LiteralPath $full -PathType Leaf) -and (Get-Item -LiteralPath $full).Length -gt $limit) {
+                        Invoke-Git $repo @("reset", "-q", "--", $f) | Out-Null
+                        Write-Log ("[$name] NOT COMMITTED (too big, {0} MB): $f" -f [int]((Get-Item -LiteralPath $full).Length / 1MB))
+                    }
+                }
+                if ((Invoke-Git $repo @("diff", "--cached", "--name-only")).Out) {
+                    $msg = "{0}: {1}" -f $cfg.commitPrefix, (Get-Date -Format "yyyy-MM-dd HH:mm")
+                    $c = Invoke-Git $repo @("commit", "-q", "-m", $msg) 900
+                    if ($c.Ok) { Write-Log "[$name] committed" } else { Write-Log "[$name] COMMIT FAILED: $(Short $c.All)"; continue }
+                }
             }
-        } else {
-            $ps = Invoke-Git $repo @("push", "-u", "origin", $branch)
-            if ($ps.Ok) { Write-Log "[$name] pushed new branch $branch" } else { Write-Log "[$name] PUSH FAILED: $($ps.Out)" }
+
+            if (-not $remote) { continue }   # local-only repo, nothing more to do
+            if (-not (Invoke-Git $repo @("rev-parse", "--verify", "-q", "HEAD")).Ok) { continue }   # empty repo, nothing to push yet
+
+            # 2. Pull (rebase our local commits on top of GitHub's)
+            $upstream = (Invoke-Git $repo @("rev-parse", "--abbrev-ref", "@{u}")).Ok
+            if ($doPull -and $upstream) {
+                $p = Invoke-GitNet $repo @("pull", "--rebase", "--autostash")
+                if (-not $p.Ok) {
+                    Invoke-Git $repo @("rebase", "--abort") | Out-Null
+                    if ($p.All -match 'CONFLICT|could not apply') {
+                        # Keep your commits safe on GitHub even though they can't be merged automatically.
+                        $bk = "autosync-backup/$machine-$(Get-Date -Format 'yyyy-MM-dd')"
+                        $b = Invoke-GitNet $repo @("push", "--force", "origin", "HEAD:refs/heads/$bk")
+                        $safe = if ($b.Ok) { "your commits are backed up on GitHub branch $bk" } else { "backup push failed too" }
+                        Write-Log "[$name] PULL CONFLICT - not merged, $safe. Fix by hand. $(Short $p.All)"
+                    } else {
+                        Write-Log "[$name] PULL FAILED (will retry next sync): $(Short $p.All)"
+                    }
+                    continue
+                }
+                if ($p.All -notmatch "up to date") { Write-Log "[$name] pulled" }
+            }
+
+            # 3. Push if we have commits GitHub doesn't
+            if (-not $doPush) { continue }
+            if ($upstream) {
+                $ahead = 0; [void][int]::TryParse((Invoke-Git $repo @("rev-list", "--count", "@{u}..HEAD")).Out, [ref]$ahead)
+                if ($ahead -gt 0) {
+                    $ps = Invoke-GitNet $repo @("push")
+                    if ($ps.Ok) { Write-Log "[$name] pushed $ahead commit(s)" } else { Write-Log "[$name] PUSH FAILED: $(Short $ps.All)" }
+                }
+            } else {
+                $ps = Invoke-GitNet $repo @("push", "-u", "origin", $branch)
+                if ($ps.Ok) { Write-Log "[$name] pushed new branch $branch" } else { Write-Log "[$name] PUSH FAILED: $(Short $ps.All)" }
+            }
+        } catch {
+            Write-Log "[$name] ERROR: $($_.Exception.Message) - skipped this project, the rest of the sync carried on"
         }
     }
 
     # 4. Clone GitHub repos you own that aren't in the folder yet (needs: gh auth login)
     if ($doClone) {
-        $gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
-        if (-not $gh -and (Test-Path "C:\Program Files\GitHub CLI\gh.exe")) { $gh = "C:\Program Files\GitHub CLI\gh.exe" }
-        if ($gh) {
+        Set-Content $LockFile $PID
+        if ($GhExe) {
             $ghArgs = @("repo", "list")
             if ($cfg.githubUser) { $ghArgs += $cfg.githubUser }
-            $json = & $gh @ghArgs --limit 500 --json name,url,isArchived,isFork 2>&1
-            if ($LASTEXITCODE -eq 0) {
-                foreach ($r in ($json | ConvertFrom-Json)) {
+            $ghArgs += @("--limit", "500", "--json", "name,url,isArchived,isFork")
+            $list = Invoke-Proc $GhExe $ghArgs 120
+            if ($list.Ok) {
+                foreach ($r in ($list.Out | ConvertFrom-Json)) {
                     if ($r.isArchived -or $r.isFork) { continue }
                     if ($knownRemotes.ContainsKey($r.name.ToLower())) { continue }
                     if ($Exclude -contains $r.name.ToLower()) { continue }
                     $target = Join-Path $ProjectsDir $r.name
                     if (Test-Path $target) { Write-Log "[clone] SKIPPED $($r.name): folder already exists"; continue }
-                    $out = & git clone "$($r.url).git" $target 2>&1 | Out-String
-                    if ($LASTEXITCODE -eq 0) { Write-Log "[clone] cloned new repo $($r.name)" } else { Write-Log "[clone] FAILED $($r.name): $out" }
+                    Set-Content $LockFile $PID
+                    $cl = Invoke-Proc $GitExe @("clone", "$($r.url).git", $target) 3600
+                    if ($cl.Ok) { Write-Log "[clone] cloned new repo $($r.name)" } else { Write-Log "[clone] FAILED $($r.name): $(Short $cl.All)" }
                 }
             } else {
-                Write-Log "[clone] gh repo list failed (run 'gh auth login'): $json"
+                Write-Log "[clone] gh repo list failed (run 'gh auth login'): $(Short $list.All)"
             }
         } else {
             Write-Log "[clone] skipped: GitHub CLI (gh) not installed"
@@ -188,6 +267,11 @@ try {
 
     Write-Log "---- sync done ----"
 }
+catch {
+    Write-Log "[autosync] ERROR: $($_.Exception.Message)"
+    Write-Log "---- sync done ----"
+}
 finally {
-    Remove-Item $LockFile -ErrorAction SilentlyContinue
+    $mine = (Get-Content $LockFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ("$mine" -eq "$PID") { Remove-Item $LockFile -ErrorAction SilentlyContinue }
 }
