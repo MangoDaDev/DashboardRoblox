@@ -279,6 +279,7 @@ function makeEntry(ts, msg) {
     else { proj = null; e.kind = 'clone'; e.level = /failed/i.test(t) ? 'error' : 'warn'; t = /gh repo list failed/.test(t) ? 'Could not list GitHub repos (GitHub CLI not logged in)' : 'Cloning skipped: ' + t.replace(/^skipped: /, ''); }
   } else if ((m = t.match(/^committed: (.*)$/))) { e.kind = 'commit'; e.level = 'ok'; t = `Committed "${m[1]}"`; }
   else if (/^committed/.test(t)) { e.kind = 'commit'; e.level = 'ok'; t = 'Committed changes'; }
+  else if (/^pulled, but your unsaved edits clashed/.test(t)) { e.kind = 'pull'; e.level = 'info'; t = 'Pulled. Some unsaved edits clashed and were kept in git stash (nothing lost)'; }
   else if (/^pulled/.test(t)) { e.kind = 'pull'; e.level = 'ok'; t = 'Pulled from GitHub'; }
   else if ((m = t.match(/^pushed (\d+) commit/))) { e.kind = 'push'; e.level = 'ok'; t = `Pushed ${m[1]} commit${m[1] === '1' ? '' : 's'}`; }
   else if ((m = t.match(/^pushed new branch (.+)/))) { e.kind = 'push'; e.level = 'ok'; t = `Pushed new branch ${m[1]}`; }

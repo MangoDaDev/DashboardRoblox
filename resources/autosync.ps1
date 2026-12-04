@@ -1,4 +1,4 @@
-# AutoSync-Version: 5
+# AutoSync-Version: 6
 # AutoSync - commits, pulls and pushes every git repo in your projects folder,
 # and clones any GitHub repo you own that isn't in the folder yet.
 #
@@ -13,7 +13,8 @@
 #   - git output is read straight from the process (works even if the hidden console is gone)
 #   - each project is isolated: an error in one never stops the others
 #   - stale lock files from crashed runs are cleaned up automatically
-#   - network steps (pull/push) retry once
+#   - network steps (fetch/pull/push/repo list) retry once
+#   - it only pulls when GitHub has something new, so in-progress edits are left alone
 #   - on a pull conflict your commits are still pushed to a backup branch, so they're safe on GitHub
 #
 # Settings: config.json next to this script (Project Hub edits it for you).
@@ -217,10 +218,21 @@ try {
             # 2. Pull (rebase our local commits on top of GitHub's)
             $upstream = (Invoke-Git $repo @("rev-parse", "--abbrev-ref", "@{u}")).Ok
             if ($doPull -and $upstream) {
-                $p = Invoke-GitNet $repo @("pull", "--rebase", "--autostash")
+                # Only pull when GitHub actually has something new. Pulling when nothing changed would set your
+                # in-progress edits aside and put them back for no reason, which can clash if a file is mid-save.
+                $f = Invoke-GitNet $repo @("fetch", "--quiet", "origin")
+                if (-not $f.Ok) { Write-Log "[$name] PULL FAILED (will retry next sync): $(Short $f.All)"; continue }
+                $behind = 0; [void][int]::TryParse((Invoke-Git $repo @("rev-list", "--count", "HEAD..@{u}")).Out, [ref]$behind)
+                $p = if ($behind -gt 0) { Invoke-GitNet $repo @("pull", "--rebase", "--autostash") } else { @{ Ok = $true; All = "up to date" } }
+                $rebasing = (Test-Path "$gitDir\rebase-merge") -or (Test-Path "$gitDir\rebase-apply")
+                if (-not $p.Ok -and -not $rebasing -and $p.All -match 'autostash') {
+                    # The pull worked; only putting your unsaved edits back clashed. Git keeps them safe in its stash.
+                    Write-Log "[$name] pulled, but your unsaved edits clashed with the new changes; they're kept in git stash (nothing lost)"
+                    $p = @{ Ok = $true; All = "pulled" }
+                }
                 if (-not $p.Ok) {
                     Invoke-Git $repo @("rebase", "--abort") | Out-Null
-                    if ($p.All -match 'CONFLICT|could not apply') {
+                    if ($rebasing -or $p.All -match 'CONFLICT|could not apply') {
                         # Keep your commits safe on GitHub even though they can't be merged automatically.
                         $bk = "autosync-backup/$machine-$(Get-Date -Format 'yyyy-MM-dd')"
                         $b = Invoke-GitNet $repo @("push", "--force", "origin", "HEAD:refs/heads/$bk")
@@ -259,6 +271,7 @@ try {
             if ($cfg.githubUser) { $ghArgs += $cfg.githubUser }
             $ghArgs += @("--limit", "500", "--json", "name,url,isArchived,isFork")
             $list = Invoke-Proc $GhExe $ghArgs 120
+            if (-not $list.Ok) { Start-Sleep -Seconds 20; $list = Invoke-Proc $GhExe $ghArgs 120 }   # one retry for network blips
             if ($list.Ok) {
                 foreach ($r in ($list.Out | ConvertFrom-Json)) {
                     if ($r.isArchived -or $r.isFork) { continue }
