@@ -1329,8 +1329,10 @@ window.addEventListener('focus', () => { if (C.tabs.length) refreshOpenFiles(); 
 
 // ================================================================ one-click Studio + new project wizard
 async function openConnect(name) {
-  toast(`Starting Rojo and opening ${name}…`, 'info', 2500);
+  toast(`Getting the latest code and opening ${name}…`, 'info', 2500);
   const r = await act('studio:openConnect', null, name);
+  if (r && r.pullWarning) toast(r.pullWarning, 'error', 9000);
+  else if (r && r.pulled) toast(`Pulled ${r.pulled} newer commit${r.pulled > 1 ? 's' : ''} from GitHub first`, 'ok', 5000);
   if (!r || r.ok === false) return;
   if (r.mode === 'auto') toast(`Opening in Studio. Rojo will connect by itself (port ${r.port}).`, 'ok', 6000);
   else if (r.mode === 'default') toast('Opening the local place. Rojo is on its default port, so in Studio just press Connect when Rojo offers it (Plugins tab → Rojo). Once you publish, opening the game connects by itself.', 'ok', 12000);

@@ -1203,7 +1203,34 @@ async function waitForServe(key, ms = 15000) {
   while (Date.now() < end) { const s = getServe(key); if (s.status === 'running') return true; if (s.status === 'error') return false; await new Promise(r => setTimeout(r, 250)); }
   return getServe(key).status === 'running';
 }
+// Before opening a project in Studio, bring in anything newer from GitHub (e.g. work done on another PC),
+// so Rojo always syncs the latest code into Studio. Never blocks opening: problems are just reported.
+async function pullLatest(name) {
+  const p = projects.get(name);
+  if (!p || p.gitType !== 'repo' || !p.remote) return { pulled: 0 };
+  const dir = p.dir;
+  if (!(await git(dir, ['rev-parse', '--abbrev-ref', '@{u}'])).ok) return { pulled: 0 };
+  const f = await git(dir, ['fetch', '--quiet', 'origin'], { timeout: 120000 });
+  if (!f.ok) return { pulled: 0, warning: 'Could not reach GitHub to check for newer code' };
+  const behind = parseInt((await git(dir, ['rev-list', '--count', 'HEAD..@{u}'])).out, 10) || 0;
+  if (!behind) return { pulled: 0 };
+  const r = await git(dir, ['pull', '--rebase', '--autostash'], { timeout: 300000 });
+  if (!r.ok) {
+    const gd = path.join(dir, '.git');
+    if (['rebase-merge', 'rebase-apply'].some(x => fs.existsSync(path.join(gd, x)))) await git(dir, ['rebase', '--abort']);
+    rescanOne(name);
+    return { pulled: 0, warning: `GitHub has ${behind} newer commit${behind > 1 ? 's' : ''} that clash with changes on this PC, so they weren't pulled. Opening this PC's version.` };
+  }
+  appendLog(`[${name}] pulled`);
+  rescanOne(name);
+  return { pulled: behind };
+}
 async function openAndConnect(name) {
+  const fresh = await pullLatest(name);
+  const res = await openAndConnectInner(name);
+  return { ...res, pulled: fresh.pulled, pullWarning: fresh.warning || null };
+}
+async function openAndConnectInner(name) {
   const rojos = [...rojoProjects.values()].filter(r => r.name === name);
   const r = rojos.find(x => x.file === 'default.project.json') || rojos[0];
   const link = settings.placeLinks[name];
