@@ -1364,7 +1364,6 @@ window.addEventListener('focus', () => { if (C.tabs.length) refreshOpenFiles(); 
 
 // ================================================================ one-click Studio + new project wizard
 async function openConnect(name) {
-  toast(`Getting the latest code and opening ${name}…`, 'info', 2500);
   const r = await act('studio:openConnect', null, name);
   if (r && r.pullWarning) toast(r.pullWarning, 'error', 9000);
   else if (r && r.pulled) toast(`Pulled ${r.pulled} newer commit${r.pulled > 1 ? 's' : ''} from GitHub first`, 'ok', 5000);

@@ -2234,7 +2234,7 @@ const handlers = {
   'place:link': (name, input) => linkPlace(name, input),
   'place:unlink': name => unlinkPlace(name),
   'place:open': name => openPlace(name),
-  'studio:openConnect': name => openAndConnect(name),
+  'studio:openConnect': name => track({ kind: 'studio', project: name, verb: 'Opening', title: `Getting the latest code and opening ${name} in Studio`, doneTitle: `Opened ${name} in Studio`, failTitle: `Couldn't open ${name} in Studio` }, () => openAndConnect(name)),
   'git:init': name => track({ kind: 'git', project: name, verb: 'Setting up', title: `Turning on version history for ${name}`, doneTitle: `Version history is on for ${name}`, failTitle: `Couldn't turn on version history for ${name}` }, t => withProject(name, t, () => gitInit(name))),
   'git:createRemote': (name, vis, repoName) => track({ kind: 'git', project: name, verb: 'Uploading', title: `Creating a GitHub repo for ${name} and uploading it`, doneTitle: `${name} is on GitHub now`, failTitle: `Couldn't put ${name} on GitHub` }, t => withProject(name, t, () => ghCreateRepo(name, vis, repoName))),
   'git:connect': (name, url) => track({ kind: 'git', project: name, verb: 'Connecting', title: `Connecting ${name} to GitHub`, doneTitle: `${name} is connected to GitHub`, failTitle: `Couldn't connect ${name} to GitHub` }, t => withProject(name, t, () => connectRemote(name, url))),
