@@ -15,6 +15,7 @@ const LOG_FILE = path.join(AUTOSYNC_DIR, 'autosync.log');
 const SCRIPT = path.join(AUTOSYNC_DIR, 'autosync.ps1');
 const CONFIG_FILE = path.join(AUTOSYNC_DIR, 'config.json');
 const LOCK_FILE = path.join(AUTOSYNC_DIR, 'autosync.lock');
+const STATUS_FILE = path.join(AUTOSYNC_DIR, 'status.json');
 const ROKIT = path.join(HOME, '.rokit', 'tool-storage');
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
 const ROBLOX_DIR = path.join(LOCALAPPDATA, 'Roblox');
@@ -134,6 +135,136 @@ function pinnedTool(dir, tool) {
   }
   return null;
 }
+
+// ================================================================ live tasks ("what is Project Hub doing right now")
+// Every longer job (pushes, pulls, clones, updates, the AutoSync run...) is a task. The window shows running
+// tasks live, and finished ones for a few seconds, so you always know what's happening and how it ended.
+const tasks = new Map();
+let taskSeq = 0, tasksTimer = null, syncLive = null;
+function publicTasks() {
+  const list = [...tasks.values()].map(t => ({ id: t.id, kind: t.kind, title: t.title, detail: t.detail, project: t.project, verb: t.verb, progress: t.progress, state: t.state, startedAt: t.startedAt, endedAt: t.endedAt }));
+  if (syncLive) list.unshift(syncLive);
+  return list;
+}
+function emitTasks() {
+  if (tasksTimer) return;
+  tasksTimer = setTimeout(() => { tasksTimer = null; send('tasks:update', publicTasks()); updateTray(); }, 80);
+}
+function startTask({ kind = 'job', title, detail = '', project = null, verb = null }) {
+  const t = { id: `t${++taskSeq}`, kind, title, detail, project, verb, progress: null, state: 'running', startedAt: Date.now(), endedAt: null };
+  t.update = patch => { if (t.state === 'running') { Object.assign(t, patch); emitTasks(); } return t; };
+  t.finish = (state, title, detail = '') => {
+    if (t.state !== 'running') return t;
+    Object.assign(t, { state, title: title || t.title, detail, progress: null, endedAt: Date.now() });
+    emitTasks();
+    setTimeout(() => { tasks.delete(t.id); emitTasks(); }, state === 'error' ? 15000 : 6000);
+    return t;
+  };
+  tasks.set(t.id, t);
+  emitTasks();
+  return t;
+}
+const runningTasks = () => [...tasks.values()].filter(t => t.state === 'running');
+// Runs fn as a task. fn returns { ok, error, done } where done is the "finished" line to show.
+async function track(opts, fn) {
+  const t = startTask(opts);
+  try {
+    const r = await fn(t);
+    if (r && r.ok === false) t.finish('error', opts.failTitle || `${opts.title} failed`, r.error || '');
+    else t.finish(r && r.warn ? 'error' : 'ok', (r && r.done) || opts.doneTitle || opts.title, (r && r.doneDetail) || '');
+    return r;
+  } catch (e) {
+    t.finish('error', opts.failTitle || `${opts.title} failed`, String(e && e.message || e));
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+
+// Per-project queue: two jobs on the same project (say, a push and a pull) never run at the same time,
+// and a job waits while AutoSync is busy with that very project instead of clashing with it.
+const projQueues = new Map();
+function withProject(name, t, fn) {
+  const prev = projQueues.get(name) || Promise.resolve();
+  const next = prev.catch(() => {}).then(async () => {
+    const started = Date.now();
+    while (syncLive && syncLive.project === name && Date.now() - started < 5 * 60000) {
+      if (t) t.update({ detail: 'Waiting for AutoSync to finish with this project…' });
+      await new Promise(r => setTimeout(r, 700));
+    }
+    if (t && t.detail === 'Waiting for AutoSync to finish with this project…') t.update({ detail: '' });
+    return fn();
+  });
+  projQueues.set(name, next);
+  next.finally(() => { if (projQueues.get(name) === next) projQueues.delete(name); });
+  return next;
+}
+
+// ---- git with self-repair, retries and plain-English errors
+const NET_ERR = /could not resolve host|timed out|connection (was )?(reset|refused|closed)|unable to access|early eof|rpc failed|remote end hung up|ssl|tls|network is unreachable|operation timed out|couldn't connect/i;
+function friendlyGitError(raw) {
+  const s = String(raw || '');
+  if (/could not resolve host|network is unreachable|couldn't connect/i.test(s)) return "Couldn't reach GitHub. Check your internet connection; it'll be tried again on the next sync.";
+  if (/authentication failed|could not read username|permission denied|403/i.test(s)) return 'GitHub refused the login. Log in again under Settings → Setup on this PC.';
+  if (/repository not found|404/i.test(s)) return "GitHub can't find this repo, or your account doesn't have access to it.";
+  if (/GH001|exceeds github's file size limit|large files detected/i.test(s)) return "A file is over GitHub's 100 MB limit. Add it to .gitignore, then commit again.";
+  if (/non-fast-forward|fetch first|\[rejected\]/i.test(s)) return 'GitHub has newer commits than this PC. Pull (or press Sync) first, then push.';
+  if (/index\.lock/i.test(s)) return 'Git is busy with this project in another program. Try again in a moment.';
+  if (/timed out after/i.test(s)) return 'It took too long and was stopped. It will be tried again on the next sync.';
+  if (/would be overwritten|local changes/i.test(s)) return 'You have uncommitted changes that clash with this. Commit first, then try again.';
+  return s.trim().split('\n').filter(Boolean).pop() || 'Git failed';
+}
+// A git lock file left by a crashed program blocks every git command; clear it when nothing is using it.
+async function clearStaleIndexLock(dir) {
+  const f = path.join(dir, '.git', 'index.lock');
+  try { const st = await fsp.stat(f); if (Date.now() - st.mtimeMs > 2 * 60000) { await fsp.unlink(f); return true; } } catch { /* none */ }
+  return false;
+}
+async function gitSafe(dir, args, opts) {
+  let r = await git(dir, args, opts);
+  if (!r.ok && /index\.lock/.test(r.err) && await clearStaleIndexLock(dir)) r = await git(dir, args, opts);
+  return r;
+}
+// Network git (fetch/pull/push/clone) with live progress ("Uploading… 45% · 1.2 MiB/s") and one retry on network blips.
+function gitProgress(dir, args, { timeout = 15 * 60000, onProgress } = {}) {
+  return new Promise(resolve => {
+    const full = dir ? ['-C', dir, ...args] : args;
+    let out = '', err = '', done = false;
+    let child;
+    try { child = spawn('git', full, { windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } }); }
+    catch (e) { resolve({ ok: false, out: '', err: String(e.message || e) }); return; }
+    const timer = setTimeout(() => { if (!done) { err += `\ntimed out after ${Math.round(timeout / 1000)} seconds`; try { child.kill(); } catch { /* gone */ } } }, timeout);
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => {
+      const s = String(d); err += s;
+      if (err.length > 200000) err = err.slice(-100000);
+      if (!onProgress) return;
+      const parts = s.split(/[\r\n]+/).filter(Boolean);
+      const last = parts[parts.length - 1] || '';
+      const m = last.match(/(Receiving objects|Writing objects|Resolving deltas|Compressing objects|Counting objects|Updating files):\s+(\d+)%(?:.*?,\s*([\d.]+ \w+iB)(?:\s*\|\s*([\d.]+ \w+iB\/s))?)?/);
+      if (m) onProgress({ phase: m[1], percent: +m[2], size: m[3] || null, speed: m[4] || null });
+    });
+    const finish = code => { if (done) return; done = true; clearTimeout(timer); resolve({ ok: code === 0, out, err }); };
+    child.on('error', e => { err += String(e.message || e); finish(-1); });
+    child.on('close', finish);
+  });
+}
+async function gitNet(dir, args, opts = {}, t = null) {
+  let r = await gitProgress(dir, args, opts);
+  if (!r.ok && /index\.lock/.test(r.err) && dir && await clearStaleIndexLock(dir)) r = await gitProgress(dir, args, opts);
+  if (!r.ok && NET_ERR.test(r.err) && !/rejected|conflict|could not apply/i.test(r.err)) {
+    const was = t && t.detail;
+    if (t) t.update({ detail: 'Connection problem, trying again in 5 seconds…', progress: null });
+    await new Promise(res => setTimeout(res, 5000));
+    if (t) t.update({ detail: was || '' });
+    if (opts.beforeRetry) await opts.beforeRetry();
+    r = await gitProgress(dir, args, opts);
+  }
+  return r;
+}
+const PHASE = { 'Receiving objects': 'Downloading', 'Writing objects': 'Uploading', 'Resolving deltas': 'Unpacking', 'Compressing objects': 'Packing', 'Counting objects': 'Preparing', 'Updating files': 'Writing files' };
+const progressDetail = p => [PHASE[p.phase] || p.phase, `${p.percent}%`, p.size, p.speed].filter(Boolean).join(' · ');
+const onGitProgress = t => p => t.update({ detail: progressDetail(p), progress: ['Receiving objects', 'Writing objects', 'Updating files'].includes(p.phase) ? p.percent / 100 : t.progress });
+
 const projectByName = name => projects.get(name);
 function repoDir(name) {
   const p = projects.get(name);
@@ -221,6 +352,16 @@ async function scanRepo(p) {
   info.lastWorked = Math.max(info.lastCommitTime, newestChange, info.lastWorked);
   info.remote = rm.ok ? rm.out.trim() : '';
   info.github = githubUrl(info.remote);
+  // On a side branch? AutoSync only syncs the branch you're on, so changes to main elsewhere never arrive.
+  if (info.remote && info.branch && info.branch !== '(detached)') {
+    let def = (await git(p.dir, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])).out.trim().replace(/^origin\//, '');
+    if (!def) for (const b of ['main', 'master']) if ((await git(p.dir, ['rev-parse', '--verify', '-q', `refs/remotes/origin/${b}`])).ok) { def = b; break; }
+    if (def && def !== info.branch) {
+      const c = await git(p.dir, ['rev-list', '--left-right', '--count', `HEAD...origin/${def}`]);
+      const [onlyHere, onlyMain] = c.ok ? c.out.trim().split(/\s+/).map(Number) : [0, 0];
+      info.offMain = { def, onlyHere, onlyMain };
+    }
+  }
   const gd = path.join(p.dir, '.git');
   info.inProgress = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply'].some(f => fs.existsSync(path.join(gd, f)));
   return info;
@@ -333,6 +474,64 @@ function loadLog(initial) {
   send('log:update', logEntries);
 }
 
+// ================================================================ AutoSync: is it running, and what is it doing?
+const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+// The lock file says which PowerShell run owns the sync. If that process is gone (crash, power cut) it's stale.
+function lockInfo() {
+  let text;
+  try { text = fs.readFileSync(LOCK_FILE, 'utf8').trim(); } catch { return { held: false }; }
+  const [pidS, label] = text.split(/\s+/);
+  const pid = parseInt(pidS, 10);
+  if (pid && pidAlive(pid)) return { held: true, pid, label };
+  // Give a brand-new lock a moment (the script writes it before anything else), then call it stale.
+  try { if (Date.now() - fs.statSync(LOCK_FILE).mtimeMs < 5000) return { held: true, pid, label }; } catch { return { held: false }; }
+  return { held: false, stale: true, pid };
+}
+function clearStaleLock() {
+  const l = lockInfo();
+  if (l.stale) { try { fs.unlinkSync(LOCK_FILE); } catch { /* gone */ } try { fs.unlinkSync(STATUS_FILE); } catch { /* gone */ } appendLog('[autosync] cleared a lock left by a sync that crashed'); }
+  return l;
+}
+const MODE_TITLE = { full: 'Sync all', commit: 'Commit all', pull: 'Pull all', project: 'Project sync', shutdown: 'Final sync before shutdown' };
+function describeSync(st) {
+  const p = st.project || '', n = parseInt(st.detail, 10) || 0;
+  const step = {
+    start: ['Starting', 'Getting ready to sync'],
+    check: ['Checking', `Checking ${p} for changes`],
+    commit: ['Saving', `Saving ${plural(n, 'changed file')} in ${p}`],
+    fetch: ['Checking', `Checking GitHub for changes to ${p}`],
+    pull: ['Downloading', `Downloading ${plural(n, 'new commit')} into ${p}`],
+    push: ['Uploading', `Uploading ${plural(n, 'commit')} from ${p}`],
+    pushbranch: ['Uploading', `Uploading ${p} to GitHub (branch ${st.detail})`],
+    backup: ['Backing up', `Backing up ${p} to a safe branch on GitHub`],
+    retry: ['Retrying', `Couldn't reach GitHub for ${p}, trying again in 20s`],
+    listrepos: ['Checking', 'Looking for new repos on your GitHub'],
+    clone: ['Downloading', `Downloading ${p} from GitHub`],
+  }[st.step] || ['Syncing', p ? `Syncing ${p}` : 'Syncing'];
+  const what = st.mode === 'project' && st.only ? `Syncing ${st.only}` : MODE_TITLE[st.mode] || 'Sync';
+  const count = st.total > 1 && st.step !== 'listrepos' && st.step !== 'clone' && st.index ? ` · project ${st.index} of ${st.total}` : '';
+  return {
+    id: 'autosync', kind: 'sync', state: 'running', verb: step[0], title: step[1], detail: `${what}${count}`,
+    project: ['listrepos', 'start'].includes(st.step) ? null : p || null,
+    progress: st.total > 1 && st.index ? Math.max(0, (st.index - 1) / st.total) : null,
+    startedAt: Date.parse(st.startedAt) || Date.now(), mode: st.mode,
+  };
+}
+let lastSyncKey = '';
+function readSyncStatus() {
+  let st = null;
+  try { st = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8').replace(/^﻿/, '')); } catch { /* none, or mid-write */ }
+  let live = null;
+  if (st && st.pid && pidAlive(st.pid)) live = describeSync(st);
+  else if (st && st.pid) { try { fs.unlinkSync(STATUS_FILE); } catch { /* gone */ } } // left by a crashed run
+  else if (!st && fs.existsSync(STATUS_FILE) && syncLive) live = syncLive; // half-written; keep the last good one
+  const key = live ? `${live.title}|${live.detail}` : '';
+  const wasBusy = !!syncLive;
+  syncLive = live;
+  if (key !== lastSyncKey) { lastSyncKey = key; emitTasks(); }
+  if (wasBusy !== !!live) refreshAutosync();
+}
+
 // ================================================================ AutoSync tasks
 let autosyncState = null;
 async function refreshAutosync() {
@@ -347,7 +546,7 @@ async function refreshAutosync() {
       next: main.Next ? Date.parse(main.Next) : null,
       last: main.Last ? Date.parse(main.Last) : null,
       result: main.Result,
-      busy: fs.existsSync(LOCK_FILE) || main.State === 'Running',
+      busy: lockInfo().held || !!syncLive,
       tasks: tasks.map(t => ({ name: t.Name, state: t.State, next: t.Next ? Date.parse(t.Next) : null, last: t.Last ? Date.parse(t.Last) : null, result: t.Result })),
     };
     // Watchdog: AutoSync is switched on but hasn't finished a sync for 3 intervals (at least an hour).
@@ -364,15 +563,32 @@ async function refreshAutosync() {
     updateTray();
   } catch (e) { console.error('autosync parse', e, res.out); }
 }
-function runScript(args) {
-  if (fs.existsSync(LOCK_FILE)) return { ok: false, error: 'A sync is already running. Try again when it finishes.' };
-  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT, ...args], { windowsHide: true, detached: false, stdio: 'ignore' });
-  child.on('exit', () => { refreshAutosync(); scanAll(); });
+function busyMessage() {
+  return syncLive ? `AutoSync is busy right now (${syncLive.title.charAt(0).toLowerCase() + syncLive.title.slice(1)}). Try again when it finishes.` : 'A sync is already running. Try again when it finishes.';
+}
+async function runScript(args) {
+  if (clearStaleLock().held) return { ok: false, error: busyMessage() };
+  if (!fs.existsSync(SCRIPT)) await ensureAutoSync();
+  if (!fs.existsSync(SCRIPT)) return { ok: false, error: 'The AutoSync script is missing. Press "Set up AutoSync" in Settings.' };
+  let child;
+  try { child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT, ...args], { windowsHide: true, detached: false, stdio: 'ignore' }); }
+  catch (e) { return { ok: false, error: 'Could not start AutoSync: ' + e.message }; }
+  child.on('error', e => appendLog(`[autosync] ERROR: could not start (${e.message})`));
+  child.on('exit', () => { readSyncStatus(); refreshAutosync(); scanAll(); });
+  setTimeout(readSyncStatus, 600);
   setTimeout(refreshAutosync, 800);
   return { ok: true };
 }
 async function autosyncAction(kind) {
-  if (kind === 'run') { const r = await psRun("Start-ScheduledTask -TaskName 'AutoSync'"); setTimeout(refreshAutosync, 700); return { ok: r.ok, error: r.ok ? null : r.err.trim().split('\n')[0] }; }
+  if (kind === 'run') {
+    if (clearStaleLock().held) return { ok: false, error: busyMessage() };
+    // Prefer the scheduled task (it keeps running if Project Hub closes); fall back to running the script directly.
+    const r = await psRun("Start-ScheduledTask -TaskName 'AutoSync'");
+    if (!r.ok) return runScript([]);
+    setTimeout(readSyncStatus, 900);
+    setTimeout(refreshAutosync, 900);
+    return { ok: true };
+  }
   if (kind === 'commit') return runScript(['-Mode', 'commit']);
   if (kind === 'pull') return runScript(['-Mode', 'pull']);
   const shutdownVerb = kind === 'resume' && config.shutdownSync ? 'Enable-ScheduledTask' : 'Disable-ScheduledTask';
@@ -421,53 +637,80 @@ async function setConfig(patch) {
 
 // ================================================================ per-project git actions
 async function syncProject(name) { return runScript(['-Only', name]); }
-async function commitProject(name, message, push) {
-  const dir = repoDir(name);
+function commitProject(name, message, push) {
   message = String(message || '').trim();
   if (!message) return { ok: false, error: 'Write a commit message first' };
-  await git(dir, ['add', '-A']);
-  const limit = config.maxFileMB * 1024 * 1024;
-  const staged = (await git(dir, ['diff', '--cached', '--name-only', '--diff-filter=AM', '-z'])).out.split('\0').filter(Boolean);
-  const skipped = [];
-  for (const f of staged) {
-    try { const st = await fsp.stat(path.join(dir, f)); if (st.size > limit) { await git(dir, ['reset', '-q', '--', f]); skipped.push(f); appendLog(`[${name}] NOT COMMITTED (too big, ${Math.round(st.size / 1048576)} MB): ${f}`); } } catch { /* deleted */ }
-  }
-  if (!(await git(dir, ['diff', '--cached', '--name-only'])).out.trim()) { rescanOne(name); return { ok: false, error: 'Nothing to commit' }; }
-  const c = await git(dir, ['commit', '-m', message]);
-  if (!c.ok) return { ok: false, error: c.err.trim().split('\n').pop() };
-  appendLog(`[${name}] committed: ${message.split('\n')[0]}`);
-  let pushed = null;
-  if (push) pushed = await pushProject(name, true);
-  rescanOne(name);
-  return { ok: true, skipped, pushed };
+  return track({ kind: 'git', project: name, verb: 'Saving', title: `Committing changes in ${name}`, failTitle: `Couldn't commit ${name}` }, t => withProject(name, t, async () => {
+    const dir = repoDir(name);
+    const add = await gitSafe(dir, ['add', '-A'], { timeout: 15 * 60000 });
+    if (!add.ok) return { ok: false, error: friendlyGitError(add.err) };
+    const limit = config.maxFileMB * 1024 * 1024;
+    const staged = (await git(dir, ['diff', '--cached', '--name-only', '--diff-filter=AM', '-z'])).out.split('\0').filter(Boolean);
+    const skipped = [];
+    for (const f of staged) {
+      try { const st = await fsp.stat(path.join(dir, f)); if (st.size > limit) { await git(dir, ['reset', '-q', '--', f]); skipped.push(f); appendLog(`[${name}] NOT COMMITTED (too big, ${Math.round(st.size / 1048576)} MB): ${f}`); } } catch { /* deleted */ }
+    }
+    const files = (await git(dir, ['diff', '--cached', '--name-only'])).out.split('\n').filter(Boolean).length;
+    if (!files) { rescanOne(name); return { ok: false, error: skipped.length ? `Nothing left to commit: ${plural(skipped.length, 'file was', 'files were')} over the ${config.maxFileMB} MB limit` : 'Nothing to commit' }; }
+    t.update({ title: `Committing ${plural(files, 'file')} in ${name}` });
+    const c = await gitSafe(dir, ['commit', '-q', '-m', message], { timeout: 15 * 60000 });
+    if (!c.ok) return { ok: false, error: friendlyGitError(c.err || c.out) };
+    appendLog(`[${name}] committed: ${message.split('\n')[0]}`);
+    let pushed = null;
+    if (push) { t.update({ verb: 'Uploading', title: `Uploading ${name} to GitHub` }); pushed = await pushInner(name, t); }
+    rescanOne(name);
+    const skipNote = skipped.length ? `Left out ${plural(skipped.length, 'file')} over ${config.maxFileMB} MB` : '';
+    if (pushed && pushed.ok === false) return { ok: true, warn: true, skipped, pushed, done: `Committed ${name}, but the upload failed`, doneDetail: pushed.error };
+    return { ok: true, skipped, pushed, done: push ? `Committed and uploaded ${name}` : `Committed ${plural(files, 'file')} in ${name}`, doneDetail: skipNote };
+  }));
 }
-async function pushProject(name, quiet) {
+// The push itself, run inside a project's queue.
+async function pushInner(name, t) {
   const dir = repoDir(name);
-  const p = projects.get(name);
-  if (!(await git(dir, ['remote', 'get-url', 'origin'])).ok) return { ok: false, error: 'This project has no GitHub remote' };
+  if (!(await git(dir, ['remote', 'get-url', 'origin'])).ok) return { ok: false, error: 'This project is not connected to GitHub' };
   const up = await git(dir, ['rev-parse', '--abbrev-ref', '@{u}']);
-  let r;
+  let r, ahead = 0, branch = '';
   if (up.ok) {
-    const ahead = parseInt((await git(dir, ['rev-list', '--count', '@{u}..HEAD'])).out, 10) || 0;
-    if (!ahead) return { ok: true, nothing: true };
-    r = await git(dir, ['push'], { timeout: 300000 });
+    ahead = parseInt((await git(dir, ['rev-list', '--count', '@{u}..HEAD'])).out, 10) || 0;
+    if (!ahead) return { ok: true, nothing: true, done: `${name} is already up to date on GitHub` };
+    t.update({ verb: 'Uploading', title: `Uploading ${plural(ahead, 'commit')} from ${name}` });
+    r = await gitNet(dir, ['push', '--progress'], { timeout: 15 * 60000, onProgress: onGitProgress(t) }, t);
     appendLog(r.ok ? `[${name}] pushed ${ahead} commit(s)` : `[${name}] PUSH FAILED: ${r.err.trim()}`);
   } else {
-    const branch = (await git(dir, ['branch', '--show-current'])).out.trim();
-    r = await git(dir, ['push', '-u', 'origin', branch], { timeout: 300000 });
+    branch = (await git(dir, ['branch', '--show-current'])).out.trim() || 'main';
+    t.update({ verb: 'Uploading', title: `Uploading ${name} to GitHub (branch ${branch})` });
+    r = await gitNet(dir, ['push', '--progress', '-u', 'origin', branch], { timeout: 15 * 60000, onProgress: onGitProgress(t) }, t);
     appendLog(r.ok ? `[${name}] pushed new branch ${branch}` : `[${name}] PUSH FAILED: ${r.err.trim()}`);
   }
-  if (!quiet) rescanOne(name);
-  void p;
-  return r.ok ? { ok: true } : { ok: false, error: r.err.trim().split('\n').pop() };
+  if (!r.ok) return { ok: false, error: friendlyGitError(r.err) };
+  return { ok: true, done: branch ? `Uploaded ${name} to GitHub` : `Uploaded ${plural(ahead, 'commit')} from ${name}` };
 }
-async function pullProject(name) {
-  const dir = repoDir(name);
-  const r = await git(dir, ['pull', '--rebase', '--autostash'], { timeout: 300000 });
-  if (!r.ok) { await git(dir, ['rebase', '--abort']); rescanOne(name); return { ok: false, error: 'Pull hit a conflict, nothing was changed. Fix it by hand.' }; }
-  if (!/up to date/i.test(r.out)) appendLog(`[${name}] pulled`);
-  rescanOne(name);
-  return { ok: true };
+function pushProject(name) {
+  return track({ kind: 'git', project: name, verb: 'Uploading', title: `Uploading ${name} to GitHub`, failTitle: `Couldn't upload ${name}` },
+    t => withProject(name, t, async () => { const r = await pushInner(name, t); rescanOne(name); return r; }));
+}
+function pullProject(name) {
+  return track({ kind: 'git', project: name, verb: 'Checking', title: `Checking GitHub for changes to ${name}`, failTitle: `Couldn't download changes for ${name}` }, t => withProject(name, t, async () => {
+    const dir = repoDir(name);
+    if (!(await git(dir, ['rev-parse', '--abbrev-ref', '@{u}'])).ok) return { ok: false, error: 'This project is not connected to a branch on GitHub' };
+    const f = await gitNet(dir, ['fetch', '--progress', 'origin'], { timeout: 15 * 60000, onProgress: onGitProgress(t) }, t);
+    if (!f.ok) { rescanOne(name); return { ok: false, error: friendlyGitError(f.err) }; }
+    const behind = parseInt((await git(dir, ['rev-list', '--count', 'HEAD..@{u}'])).out, 10) || 0;
+    if (!behind) { rescanOne(name); return { ok: true, done: `${name} is already up to date` }; }
+    t.update({ verb: 'Downloading', title: `Downloading ${plural(behind, 'new commit')} into ${name}`, detail: '', progress: null });
+    const r = await gitSafe(dir, ['pull', '--rebase', '--autostash'], { timeout: 15 * 60000 });
+    if (!r.ok) {
+      const gd = path.join(dir, '.git');
+      const rebasing = fs.existsSync(path.join(gd, 'rebase-merge')) || fs.existsSync(path.join(gd, 'rebase-apply'));
+      if (!rebasing && /autostash/i.test(r.err + r.out)) { appendLog(`[${name}] pulled, but your unsaved edits clashed with the new changes; they're kept in git stash (nothing lost)`); rescanOne(name); return { ok: true, done: `Downloaded ${plural(behind, 'commit')} into ${name}`, doneDetail: 'Some of your unsaved edits clashed and were kept safe in git stash' }; }
+      await git(dir, ['rebase', '--abort']);
+      rescanOne(name);
+      return { ok: false, error: rebasing || /conflict|could not apply/i.test(r.err + r.out) ? 'Your commits and GitHub changed the same lines. Nothing was changed here; merge it by hand.' : friendlyGitError(r.err) };
+    }
+    appendLog(`[${name}] pulled`);
+    rescanOne(name);
+    return { ok: true, done: `Downloaded ${plural(behind, 'new commit')} into ${name}` };
+  }));
 }
 async function fileAt(name, rev, rel) {
   const dir = repoDir(name);
@@ -561,15 +804,15 @@ async function connectRemote(name, url) {
   const has = (await git(dir, ['remote', 'get-url', 'origin'])).ok;
   let r = await git(dir, has ? ['remote', 'set-url', 'origin', url] : ['remote', 'add', 'origin', url]);
   if (!r.ok) return { ok: false, error: r.err.trim() };
-  r = await git(dir, ['fetch', 'origin'], { timeout: 600000 });
-  if (!r.ok) return { ok: false, error: 'Connected, but could not reach the repo: ' + r.err.trim().split('\n').pop() };
+  r = await gitNet(dir, ['fetch', 'origin'], { timeout: 600000 });
+  if (!r.ok) return { ok: false, error: 'Connected, but could not reach the repo: ' + friendlyGitError(r.err) };
   const branch = (await git(dir, ['branch', '--show-current'])).out.trim() || 'main';
   const remoteHead = (await git(dir, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'])).out.trim().replace(/^origin\//, '');
   const remoteBranches = (await git(dir, ['branch', '-r', '--format=%(refname:short)'])).out.split('\n').map(s => s.trim()).filter(s => s && s !== 'origin/HEAD' && s !== 'origin');
   let note = null;
   if (!remoteBranches.length) {
-    r = await git(dir, ['push', '-u', 'origin', branch], { timeout: 600000 });
-    note = r.ok ? 'The repo was empty, so your project was pushed to it.' : 'Connected, but the first push failed: ' + r.err.trim().split('\n').pop();
+    r = await gitNet(dir, ['push', '-u', 'origin', branch], { timeout: 600000 });
+    note = r.ok ? 'The repo was empty, so your project was pushed to it.' : 'Connected, but the first push failed: ' + friendlyGitError(r.err);
   } else {
     const target = remoteBranches.includes(`origin/${branch}`) ? branch : (remoteHead || remoteBranches[0].replace(/^origin\//, ''));
     const related = (await git(dir, ['merge-base', 'HEAD', `origin/${target}`])).ok;
@@ -598,18 +841,20 @@ async function ghRepos(force) {
   ghRepoCache = { at: Date.now(), list };
   return list;
 }
-async function ghClone(nameWithOwner, folderName) {
+async function ghClone(nameWithOwner, folderName, t) {
   const folder = String(folderName || nameWithOwner.split('/').pop()).replace(/[<>:"/\\|?*]+/g, '').trim();
   const dir = path.join(PROJECTS_DIR, folder);
   if (fs.existsSync(dir)) return { ok: false, error: `A folder called "${folder}" already exists` };
-  const r = await run('git', ['clone', `https://github.com/${nameWithOwner}.git`, dir], { timeout: 1800000 });
-  if (!r.ok) return { ok: false, error: r.err.trim().split('\n').pop() };
+  // Don't leave a half-downloaded folder behind: it would block the next try.
+  const cleanUp = async () => { try { if (fs.existsSync(dir)) await fsp.rm(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* leave it */ } };
+  const r = await gitNet(null, ['clone', '--progress', `https://github.com/${nameWithOwner}.git`, dir], { timeout: 1800000, onProgress: t && onGitProgress(t), beforeRetry: cleanUp }, t);
+  if (!r.ok) { await cleanUp(); return { ok: false, error: friendlyGitError(r.err) }; }
   appendLog(`[clone] cloned new repo ${folder}`);
   ghRepoCache = null;
   projects.set(folder, await scanRepo({ name: folder, dir, gitType: 'repo' }));
   send('project:update', projects.get(folder));
   await refreshRojoProjects();
-  return { ok: true, name: folder };
+  return { ok: true, name: folder, done: `Downloaded ${folder} from GitHub` };
 }
 async function setVisibility(name, vis) {
   const p = projects.get(name);
@@ -1507,8 +1752,9 @@ async function freePortForNew() {
   while (used.has(p) || !(await portFree(p))) p++;
   return p;
 }
-async function createProject(opts) {
-  const progress = (step, state, detail) => send('create:progress', { step, state, detail });
+const CREATE_STEPS = { code: 'Copying files', place: 'Copying the place file', git: 'Saving the first version', github: 'Creating the GitHub repo and uploading', wally: 'Installing Wally packages', studio: 'Opening in Studio' };
+async function createProject(opts, t) {
+  const progress = (step, state, detail) => { send('create:progress', { step, state, detail }); if (t && state === 'run' && CREATE_STEPS[step]) t.update({ detail: CREATE_STEPS[step] }); };
   const name = String(opts.name || '').trim();
   const folder = name.replace(/[<>:"/\\|?*]+/g, '').replace(/\s+/g, ' ').trim();
   const repoName = name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -1685,49 +1931,119 @@ function openTerminal(p) {
 // ================================================================ auto-update (from GitHub releases of the DashboardRoblox repo)
 let updater = null;
 let updateState = { state: app.isPackaged ? 'idle' : 'dev' };
+let updTask = null, updManual = false, updCheckP = null, updRetry = null, updHasLogin = false;
 function setUpdate(patch) { updateState = { ...updateState, ...patch }; send('update:status', updateState); }
+const mb = b => `${(b / 1048576).toFixed(b < 10 * 1048576 ? 1 : 0)} MB`;
 // If you're logged in to the GitHub CLI, check for updates with that login. This keeps updates working
 // even if the DashboardRoblox repo is made private. Without a login it uses the public download.
 async function useGitHubLogin() {
   if (!updater) return;
   const r = await run(findGh(), ['auth', 'token'], { timeout: 10000 });
   const token = r.ok ? r.out.trim() : '';
+  updHasLogin = !!token;
   if (token) updater.setFeedURL({ provider: 'github', owner: 'MangoDaDev', repo: 'DashboardRoblox', private: true, token });
   else updater.setFeedURL({ provider: 'github', owner: 'MangoDaDev', repo: 'DashboardRoblox' });
 }
+function friendlyUpdateError(e) {
+  const s = String((e && e.message) || e || '');
+  if (/\b404\b|cannot find latest|not found/i.test(s)) return updHasLogin
+    ? "GitHub didn't show any Project Hub releases (404). Your GitHub account may not have access to the DashboardRoblox repo."
+    : "Couldn't find updates. If the DashboardRoblox repo is private, log in to GitHub under Settings → Setup on this PC.";
+  if (/\b401\b|\b403\b|bad credentials/i.test(s)) return 'GitHub refused the login while checking for updates. Log in again under Settings → Setup on this PC.';
+  if (/ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|net::|socket hang up|network/i.test(s)) return "Couldn't reach GitHub to check for updates. Check your internet connection.";
+  if (/sha512|checksum|signature/i.test(s)) return 'The update download was damaged. It will be downloaded again on the next check.';
+  if (/ENOSPC|disk/i.test(s)) return 'Not enough disk space to download the update.';
+  return s.split('\n')[0] || 'Update failed';
+}
+function updateTaskFor(title, detail = '') {
+  if (!updTask || updTask.state !== 'running') updTask = startTask({ kind: 'update', verb: 'Updating', title, detail });
+  else updTask.update({ title, detail });
+  return updTask;
+}
 function initUpdater() {
   if (!app.isPackaged) return;
-  try { updater = require('electron-updater').autoUpdater; } catch (e) { console.error('updater', e); return; }
+  try { updater = require('electron-updater').autoUpdater; } catch (e) { console.error('updater', e); setUpdate({ state: 'error', error: 'The updater is missing from this install. Reinstall Project Hub to get updates again.' }); return; }
   updater.autoDownload = true;
   updater.autoInstallOnAppQuit = true;
-  updater.on('checking-for-update', () => setUpdate({ state: 'checking', error: null }));
-  updater.on('update-available', i => setUpdate({ state: 'downloading', version: i.version, percent: 0 }));
-  updater.on('update-not-available', () => setUpdate({ state: 'latest', checkedAt: Date.now() }));
-  updater.on('download-progress', p => setUpdate({ state: 'downloading', percent: Math.round(p.percent || 0) }));
+  updater.on('checking-for-update', () => { setUpdate({ state: 'checking', error: null }); if (updManual) updateTaskFor('Checking for Project Hub updates'); });
+  updater.on('update-available', i => {
+    setUpdate({ state: 'downloading', version: i.version, percent: 0, error: null });
+    updateTaskFor(`Downloading Project Hub ${i.version}`, 'Starting download…').update({ progress: 0 });
+  });
+  updater.on('update-not-available', () => {
+    setUpdate({ state: 'latest', checkedAt: Date.now(), error: null });
+    if (updTask && updTask.state === 'running') updTask.finish('ok', `Project Hub ${app.getVersion()} is the newest version`);
+  });
+  updater.on('download-progress', p => {
+    const pct = Math.round(p.percent || 0);
+    setUpdate({ state: 'downloading', percent: pct, transferred: p.transferred, total: p.total, speed: p.bytesPerSecond });
+    updateTaskFor(`Downloading Project Hub ${updateState.version || ''}`.trim(), `${pct}% · ${mb(p.transferred || 0)} of ${mb(p.total || 0)}${p.bytesPerSecond ? ` · ${mb(p.bytesPerSecond)}/s` : ''}`).update({ progress: (p.percent || 0) / 100 });
+  });
   updater.on('update-downloaded', i => {
-    setUpdate({ state: 'ready', version: i.version });
+    setUpdate({ state: 'ready', version: i.version, error: null });
+    if (updTask) updTask.finish('ok', `Project Hub ${i.version} is ready`, 'Restart to finish updating. It also installs by itself when you quit.');
     notify('app', `Project Hub ${i.version} is ready`, 'Restart Project Hub to update. It also updates by itself the next time you quit.');
   });
-  updater.on('error', e => setUpdate({ state: 'error', error: String((e && e.message) || e).split('\n')[0] }));
-  const check = async () => {
-    if (!settings.autoUpdate || updateState.state === 'ready' || updateState.state === 'downloading') return;
-    await useGitHubLogin();
-    updater.checkForUpdates().catch(() => {});
-  };
-  setTimeout(check, 20000);
-  setInterval(check, 3 * 3600 * 1000);
+  updater.on('error', e => {
+    const msg = friendlyUpdateError(e);
+    setUpdate({ state: 'error', error: msg, checkedAt: Date.now() });
+    // Automatic checks fail quietly (the reason shows in Settings) and try again in 15 minutes.
+    if (updTask && updTask.state === 'running') updTask.finish('error', updateState.version && /download/i.test(updTask.title) ? `Couldn't download Project Hub ${updateState.version}` : "Couldn't check for updates", msg);
+    clearTimeout(updRetry);
+    if (settings.autoUpdate) updRetry = setTimeout(() => runUpdateCheck(false), 15 * 60000);
+  });
+  setTimeout(() => runUpdateCheck(false), 20000);
+  setInterval(() => runUpdateCheck(false), 3 * 3600 * 1000);
 }
-async function checkUpdates() {
-  if (!updater) return { ok: false, error: 'Updates only work in the installed app' };
-  try { await useGitHubLogin(); await updater.checkForUpdates(); return { ok: true }; } catch (e) { return { ok: false, error: String(e.message || e).split('\n')[0] }; }
+// One check at a time; a check that hangs is given up on after 2 minutes so it can't block the next one.
+function runUpdateCheck(manual) {
+  if (!updater) return Promise.resolve({ ok: false, error: 'Updates only work in the installed app' });
+  if (!manual && !settings.autoUpdate) return Promise.resolve({ ok: true });
+  if (updateState.state === 'ready') return Promise.resolve({ ok: true, ready: true });
+  if (updateState.state === 'downloading') return Promise.resolve({ ok: true, downloading: true });
+  if (manual) updManual = true;
+  if (updCheckP) { if (manual && !(updTask && updTask.state === 'running')) updateTaskFor('Checking for Project Hub updates'); return updCheckP; }
+  clearTimeout(updRetry);
+  updManual = manual;
+  if (manual) updateTaskFor('Checking for Project Hub updates');
+  updCheckP = (async () => {
+    try {
+      await useGitHubLogin();
+      let timer;
+      await Promise.race([
+        updater.checkForUpdates(),
+        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timed out: network')), 120000); }),
+      ]).finally(() => clearTimeout(timer));
+      return { ok: true };
+    } catch (e) {
+      const msg = friendlyUpdateError(e);
+      if (updateState.state !== 'error') setUpdate({ state: 'error', error: msg, checkedAt: Date.now() });
+      if (updTask && updTask.state === 'running') updTask.finish('error', "Couldn't check for updates", msg);
+      return { ok: false, error: msg };
+    } finally { updCheckP = null; }
+  })();
+  return updCheckP;
 }
-function installUpdate() {
+const checkUpdates = () => runUpdateCheck(true);
+async function installUpdate() {
   if (!updater || updateState.state !== 'ready') return { ok: false, error: 'No update is ready yet' };
+  // Let pushes, clones and other jobs finish first, so restarting never cuts one off half-way.
+  const t = startTask({ kind: 'update', verb: 'Updating', title: `Installing Project Hub ${updateState.version}` });
+  const until = Date.now() + 3 * 60000;
+  let busy;
+  while ((busy = runningTasks().filter(x => x !== t)).length && Date.now() < until) {
+    t.update({ detail: `Waiting for "${busy[0].title}" to finish first…` });
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  t.update({ detail: 'Project Hub will close and reopen by itself' });
   quitting = true;
   for (const s of serves.values()) { if (s.timer) clearTimeout(s.timer); if (s.proc) { endServeRecord(s); s.proc.kill(); } }
   clearTimeout(saveTimer);
   try { fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2)); } catch { /* ignore */ }
-  setImmediate(() => updater.quitAndInstall(true, true)); // silent install, reopen afterwards
+  setTimeout(() => {
+    try { updater.quitAndInstall(true, true); } // silent install, reopen afterwards
+    catch (e) { quitting = false; t.finish('error', "Couldn't install the update", friendlyUpdateError(e)); }
+  }, 400);
   return { ok: true };
 }
 
@@ -1802,7 +2118,9 @@ function updateTray() {
   if (!tray) return;
   const running = [...serves.values()].filter(s => s.proc).length;
   const paused = autosyncState && autosyncState.state === 'Disabled';
-  tray.setToolTip(`Project Hub${running ? ` · ${running} Rojo serve${running > 1 ? 's' : ''}` : ''}${paused ? ' · AutoSync paused' : ''}`);
+  const now = publicTasks().find(t => t.state === 'running');
+  const tip = now ? `Project Hub · ${now.title}` : `Project Hub${running ? ` · ${running} Rojo serve${running > 1 ? 's' : ''}` : ''}${paused ? ' · AutoSync paused' : ''}`;
+  tray.setToolTip(tip.length > 120 ? tip.slice(0, 119) + '…' : tip);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Open Project Hub', click: showWindow },
     { type: 'separator' },
@@ -1875,7 +2193,7 @@ function setSettings(patch) {
 // ================================================================ IPC
 const handlers = {
   'app:init': () => ({
-    projects: [...projects.values()], rojo: rojoList(), log: logEntries, autosync: autosyncState, scanning,
+    projects: [...projects.values()], rojo: rojoList(), log: logEntries, autosync: autosyncState, scanning, tasks: publicTasks(),
     settings: publicSettings(), config, places: publicLinks(), customIcons: customIcons(), firstRun: FIRST_RUN && !settings.welcomed,
     paths: { projects: PROJECTS_DIR, autosync: AUTOSYNC_DIR, log: LOG_FILE, script: SCRIPT, config: CONFIG_FILE },
   }),
@@ -1894,7 +2212,7 @@ const handlers = {
   'project:pull': name => pullProject(name),
   'project:vscode': p => openVSCode(p),
   'project:terminal': p => openTerminal(p),
-  'project:wally': name => wallyInstall(name),
+  'project:wally': name => track({ kind: 'tool', project: name, verb: 'Installing', title: `Installing Wally packages for ${name}`, doneTitle: `Wally packages installed for ${name}`, failTitle: `Wally install failed for ${name}` }, () => wallyInstall(name)),
   'git:fileAt': (name, rev, rel) => fileAt(name, rev, rel),
   'git:commitFiles': (name, hash) => commitFiles(name, hash),
   'git:fileLog': (name, rel) => fileLog(name, rel),
@@ -1911,20 +2229,20 @@ const handlers = {
   'rojo:fixClashes': () => fixClashes(),
   'rojo:logs': key => getServe(key).logs,
   'rojo:refresh': () => refreshRojoProjects(),
-  'rojo:build': key => buildPlace(key),
+  'rojo:build': key => { const n = String(key).split('/')[0]; return track({ kind: 'tool', project: n, verb: 'Building', title: `Building ${n} with Rojo`, doneTitle: `Built ${n}, opening it in Studio`, failTitle: `Rojo build failed for ${n}` }, () => buildPlace(key)); },
   'place:detect': () => detectPlaces(),
   'place:link': (name, input) => linkPlace(name, input),
   'place:unlink': name => unlinkPlace(name),
   'place:open': name => openPlace(name),
   'studio:openConnect': name => openAndConnect(name),
-  'git:init': name => gitInit(name),
-  'git:createRemote': (name, vis, repoName) => ghCreateRepo(name, vis, repoName),
-  'git:connect': (name, url) => connectRemote(name, url),
+  'git:init': name => track({ kind: 'git', project: name, verb: 'Setting up', title: `Turning on version history for ${name}`, doneTitle: `Version history is on for ${name}`, failTitle: `Couldn't turn on version history for ${name}` }, t => withProject(name, t, () => gitInit(name))),
+  'git:createRemote': (name, vis, repoName) => track({ kind: 'git', project: name, verb: 'Uploading', title: `Creating a GitHub repo for ${name} and uploading it`, doneTitle: `${name} is on GitHub now`, failTitle: `Couldn't put ${name} on GitHub` }, t => withProject(name, t, () => ghCreateRepo(name, vis, repoName))),
+  'git:connect': (name, url) => track({ kind: 'git', project: name, verb: 'Connecting', title: `Connecting ${name} to GitHub`, doneTitle: `${name} is connected to GitHub`, failTitle: `Couldn't connect ${name} to GitHub` }, t => withProject(name, t, () => connectRemote(name, url))),
   'git:disconnect': name => disconnectRemote(name),
   'git:branches': name => branches(name),
-  'git:switch': (name, branch, create) => switchBranch(name, branch, create),
+  'git:switch': (name, branch, create) => track({ kind: 'git', project: name, verb: 'Switching', title: `Switching ${name} to ${branch}`, doneTitle: `${name} is on ${branch} now`, failTitle: `Couldn't switch ${name} to ${branch}` }, t => withProject(name, t, () => switchBranch(name, branch, create))),
   'gh:repos': force => ghRepos(force),
-  'gh:clone': (nwo, folder) => ghClone(nwo, folder),
+  'gh:clone': (nwo, folder) => { const n = String(nwo).split('/').pop(); return track({ kind: 'git', project: folder || n, verb: 'Downloading', title: `Downloading ${n} from GitHub`, failTitle: `Couldn't download ${n}` }, t => ghClone(nwo, folder, t)); },
   'gh:visibility': (name, vis) => setVisibility(name, vis),
   'gh:info': name => repoInfo(name),
   'project:delete': name => deleteProject(name),
@@ -1935,10 +2253,11 @@ const handlers = {
   'templates:list': () => listTemplates(),
   'templates:add': () => addTemplate(),
   'templates:remove': file => removeTemplate(file),
-  'project:create': opts => createProject(opts),
+  'project:create': opts => { const n = String((opts && opts.name) || 'project').trim(); return track({ kind: 'job', verb: 'Creating', title: `Creating ${n}`, doneTitle: `Created ${n}`, failTitle: `Couldn't create ${n}` }, t => createProject(opts, t)); },
   'app:version': () => app.getVersion(),
   'app:welcomed': () => { settings.welcomed = true; saveSettings(); return true; },
   'update:status': () => updateState,
+  'tasks:list': () => publicTasks(),
   'update:check': () => checkUpdates(),
   'update:install': () => installUpdate(),
   'studio:openFile': async p => { const f = safePath(p); if (!/\.rbxlx?$/i.test(f)) return { ok: false, error: 'Not a Roblox place file' }; const err = await shell.openPath(f); return { ok: !err, error: err || null }; },
@@ -1974,6 +2293,11 @@ app.whenReady().then(async () => {
   if (!config.githubUser) ghUser().then(u => { if (u) { config.githubUser = u; writeConfig(); send('config:update', config); } });
   loadLog(true);
   fs.watchFile(LOG_FILE, { interval: 1500 }, () => loadLog(false));
+  // Live AutoSync progress: status.json changes at every step of a sync.
+  clearStaleLock();
+  readSyncStatus();
+  fs.watchFile(STATUS_FILE, { interval: 600 }, () => readSyncStatus());
+  setInterval(readSyncStatus, 5000); // also notices a sync that died without cleaning up
   refreshAutosync();
   setInterval(refreshAutosync, 15000);
 

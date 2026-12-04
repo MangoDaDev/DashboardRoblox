@@ -277,3 +277,25 @@ h3 .badge { text-transform: none; letter-spacing: 0; }
 @keyframes tin { from { transform: translateY(8px); opacity: 0; } }
 .skel { display: inline-block; height: 10px; width: 120px; border-radius: 5px; background: linear-gradient(90deg, var(--panel-2), var(--panel-3), var(--panel-2)); background-size: 200% 100%; animation: sk 1.2s infinite; }
 @keyframes sk { to { background-position: -200% 0; } }
+
+/* ---------- live tasks ("what's happening now") */
+.sync-card #sc-upd:empty, .sync-card #sc-now:empty, .sync-card #sc-meta:empty { display: none; }
+.sync-card .head .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sync-card .head .faint { font-weight: 500; font-size: 12px; margin-left: 2px; }
+.now { display: flex; flex-direction: column; gap: 8px; }
+.task { display: flex; gap: 8px; align-items: flex-start; min-width: 0; animation: tin .18s ease-out; }
+.task .tic { width: 16px; height: 16px; display: grid; place-items: center; flex: none; margin-top: 1px; color: var(--blue); }
+.task.ok .tic { color: var(--green); }
+.task.error .tic { color: var(--red); }
+.task .tbody { flex: 1; min-width: 0; }
+.task .tt { font-size: 12.5px; font-weight: 500; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.task.ok .tt, .task.error .tt { color: var(--muted); }
+.task .td { font-size: 11.5px; color: var(--faint); margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task.error .td { color: #ff9ea8; white-space: normal; }
+.task .bar { height: 3px; border-radius: 3px; background: var(--line-2); margin-top: 6px; overflow: hidden; }
+.task .bar i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, var(--accent), var(--blue)); transition: width .4s ease; }
+.now .more { align-self: flex-start; font-size: 12px; color: var(--muted); padding: 0; }
+.badge.working .spin { margin-right: 1px; }
+.live-line { background: rgba(85, 166, 255, .06); border: 1px solid rgba(85, 166, 255, .25); border-radius: 9px; padding: 9px 12px; margin-bottom: 12px; }
+.live-line .task .tt { -webkit-line-clamp: 1; }
+.now-card .now { padding: 10px 14px; }

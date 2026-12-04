@@ -1,4 +1,4 @@
-# AutoSync-Version: 6
+# AutoSync-Version: 7
 # AutoSync - commits, pulls and pushes every git repo in your projects folder,
 # and clones any GitHub repo you own that isn't in the folder yet.
 #
@@ -16,9 +16,11 @@
 #   - network steps (fetch/pull/push/repo list) retry once
 #   - it only pulls when GitHub has something new, so in-progress edits are left alone
 #   - on a pull conflict your commits are still pushed to a backup branch, so they're safe on GitHub
+#   - what it's doing right now is written to status.json, so Project Hub can show it live
 #
 # Settings: config.json next to this script (Project Hub edits it for you).
 # Log:      autosync.log next to this script.
+# Live:     status.json next to this script (only while a sync is running).
 
 param([switch]$Shutdown, [string]$Only = "", [ValidateSet("full", "commit", "pull")][string]$Mode = "full")
 
@@ -26,6 +28,7 @@ $ErrorActionPreference = "Continue"
 $LogFile    = Join-Path $PSScriptRoot "autosync.log"
 $LockFile   = Join-Path $PSScriptRoot "autosync.lock"
 $ConfigFile = Join-Path $PSScriptRoot "config.json"
+$StatusFile = Join-Path $PSScriptRoot "status.json"
 
 # ---- settings (defaults, overridden by config.json)
 $cfg = [ordered]@{
@@ -66,6 +69,19 @@ try {
 # stale when a run has made no progress for 30 minutes; then that stuck run is stopped and we take over.
 $label = if ($Shutdown) { "shutdown" } elseif ($Mode -ne "full") { $Mode } elseif ($Only) { "project" } else { "full" }
 $LockText = "$PID $label"
+
+# ---- live status for Project Hub: what this run is doing right now. Never allowed to break the sync.
+$RunStart = Get-Date
+$script:StIndex = 0; $script:StTotal = 0; $script:StProject = ""; $script:StStep = "start"; $script:StDetail = ""
+$Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+function Set-Status([string]$step, [string]$project = $script:StProject, [string]$detail = "") {
+    $script:StStep = $step; $script:StProject = $project; $script:StDetail = $detail
+    try {
+        $o = [ordered]@{ pid = $PID; mode = $label; only = $Only; startedAt = $RunStart.ToString("o"); updatedAt = (Get-Date).ToString("o")
+                         index = $script:StIndex; total = $script:StTotal; project = $project; step = $step; detail = $detail }
+        [System.IO.File]::WriteAllText($StatusFile, ($o | ConvertTo-Json -Compress), $Utf8NoBom)
+    } catch { }
+}
 if (Test-Path $LockFile) {
     $age = (Get-Date) - (Get-Item $LockFile).LastWriteTime
     $parts = "$(Get-Content $LockFile -ErrorAction SilentlyContinue | Select-Object -First 1)" -split ' '
@@ -131,7 +147,10 @@ function Invoke-Git($repo, [string[]]$gitArgs, [int]$TimeoutSec = 300) { Invoke-
 function Invoke-GitNet($repo, [string[]]$gitArgs) {
     $r = Invoke-Git $repo $gitArgs 900
     if (-not $r.Ok -and $r.All -notmatch 'CONFLICT|could not apply|rejected|non-fast-forward') {
+        $was = $script:StStep, $script:StDetail
+        Set-Status "retry" $script:StProject $was[0]
         Start-Sleep -Seconds 20
+        Set-Status $was[0] $script:StProject $was[1]
         $r = Invoke-Git $repo $gitArgs 900
     }
     return $r
@@ -150,10 +169,16 @@ try {
     $knownRemotes = @{}
     $machine = ($env:COMPUTERNAME -replace '[^A-Za-z0-9-]', '').ToLower()
 
-    foreach ($dir in Get-ChildItem $ProjectsDir -Directory) {
+    $repoDirs = @(Get-ChildItem $ProjectsDir -Directory | Where-Object { Test-Path (Join-Path $_.FullName ".git") })
+    # How many projects this run will actually work on (for "3 of 12" in Project Hub)
+    $script:StTotal = @($repoDirs | Where-Object {
+        (Test-Path (Join-Path $_.FullName ".git") -PathType Container) -and (-not $Only -or $_.Name -eq $Only) -and ($Exclude -notcontains $_.Name.ToLower())
+    }).Count
+    Set-Status "start" ""
+
+    foreach ($dir in $repoDirs) {
         $repo = $dir.FullName
         $name = $dir.Name
-        if (-not (Test-Path (Join-Path $repo ".git"))) { continue }
         Set-Content $LockFile $LockText   # heartbeat: this run is still making progress
 
         try {
@@ -168,6 +193,8 @@ try {
 
             if ($Only -and $name -ne $Only) { continue }
             if ($Exclude -contains $name.ToLower()) { continue }
+            $script:StIndex++
+            Set-Status "check" $name
 
             $gitDir = (Resolve-Path (Join-Path $repo $gd.Out)).Path
 
@@ -192,6 +219,7 @@ try {
             $status = if ($doCommit) { Invoke-Git $repo @("status", "--porcelain") 600 } else { @{ Ok = $true; Out = "" } }
             if (-not $status.Ok) { Write-Log "[$name] SKIPPED: git status failed ($(Short $status.All))"; continue }
             if ($status.Out) {
+                Set-Status "commit" $name "$(@($status.Out -split "`n" | Where-Object { $_.Trim() }).Count)"
                 $add = Invoke-Git $repo @("add", "-A") 900
                 if (-not $add.Ok) { Write-Log "[$name] COMMIT FAILED: $(Short $add.All)"; continue }
                 # Never commit very big files (GitHub rejects >100 MB, and big pushes time out)
@@ -220,9 +248,11 @@ try {
             if ($doPull -and $upstream) {
                 # Only pull when GitHub actually has something new. Pulling when nothing changed would set your
                 # in-progress edits aside and put them back for no reason, which can clash if a file is mid-save.
+                Set-Status "fetch" $name
                 $f = Invoke-GitNet $repo @("fetch", "--quiet", "origin")
                 if (-not $f.Ok) { Write-Log "[$name] PULL FAILED (will retry next sync): $(Short $f.All)"; continue }
                 $behind = 0; [void][int]::TryParse((Invoke-Git $repo @("rev-list", "--count", "HEAD..@{u}")).Out, [ref]$behind)
+                if ($behind -gt 0) { Set-Status "pull" $name "$behind" }
                 $p = if ($behind -gt 0) { Invoke-GitNet $repo @("pull", "--rebase", "--autostash") } else { @{ Ok = $true; All = "up to date" } }
                 $rebasing = (Test-Path "$gitDir\rebase-merge") -or (Test-Path "$gitDir\rebase-apply")
                 if (-not $p.Ok -and -not $rebasing -and $p.All -match 'autostash') {
@@ -235,6 +265,7 @@ try {
                     if ($rebasing -or $p.All -match 'CONFLICT|could not apply') {
                         # Keep your commits safe on GitHub even though they can't be merged automatically.
                         $bk = "autosync-backup/$machine-$(Get-Date -Format 'yyyy-MM-dd')"
+                        Set-Status "backup" $name $bk
                         $b = Invoke-GitNet $repo @("push", "--force", "origin", "HEAD:refs/heads/$bk")
                         $safe = if ($b.Ok) { "your commits are backed up on GitHub branch $bk" } else { "backup push failed too" }
                         Write-Log "[$name] PULL CONFLICT - not merged, $safe. Fix by hand. $(Short $p.All)"
@@ -251,10 +282,12 @@ try {
             if ($upstream) {
                 $ahead = 0; [void][int]::TryParse((Invoke-Git $repo @("rev-list", "--count", "@{u}..HEAD")).Out, [ref]$ahead)
                 if ($ahead -gt 0) {
+                    Set-Status "push" $name "$ahead"
                     $ps = Invoke-GitNet $repo @("push")
                     if ($ps.Ok) { Write-Log "[$name] pushed $ahead commit(s)" } else { Write-Log "[$name] PUSH FAILED: $(Short $ps.All)" }
                 }
             } else {
+                Set-Status "pushbranch" $name $branch
                 $ps = Invoke-GitNet $repo @("push", "-u", "origin", $branch)
                 if ($ps.Ok) { Write-Log "[$name] pushed new branch $branch" } else { Write-Log "[$name] PUSH FAILED: $(Short $ps.All)" }
             }
@@ -266,6 +299,7 @@ try {
     # 4. Clone GitHub repos you own that aren't in the folder yet (needs: gh auth login)
     if ($doClone) {
         Set-Content $LockFile $LockText
+        Set-Status "listrepos" ""
         if ($GhExe) {
             $ghArgs = @("repo", "list")
             if ($cfg.githubUser) { $ghArgs += $cfg.githubUser }
@@ -280,6 +314,7 @@ try {
                     $target = Join-Path $ProjectsDir $r.name
                     if (Test-Path $target) { Write-Log "[clone] SKIPPED $($r.name): folder already exists"; continue }
                     Set-Content $LockFile $LockText
+                    Set-Status "clone" $r.name
                     $cl = Invoke-Proc $GitExe @("clone", "$($r.url).git", $target) 3600
                     if ($cl.Ok) { Write-Log "[clone] cloned new repo $($r.name)" } else { Write-Log "[clone] FAILED $($r.name): $(Short $cl.All)" }
                 }
@@ -299,5 +334,8 @@ catch {
 }
 finally {
     $mine = (Get-Content $LockFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if (("$mine" -split " ")[0] -eq "$PID") { Remove-Item $LockFile -ErrorAction SilentlyContinue }
+    if (("$mine" -split " ")[0] -eq "$PID") {
+        Remove-Item $StatusFile -ErrorAction SilentlyContinue
+        Remove-Item $LockFile -ErrorAction SilentlyContinue
+    }
 }

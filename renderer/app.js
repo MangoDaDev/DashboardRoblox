@@ -57,7 +57,7 @@ const ic = (n, s = 16) => `<svg class="ic" width="${s}" height="${s}" viewBox="0
 
 // ================================================================ state
 const S = {
-  view: 'projects', projects: new Map(), rojo: new Map(), log: [], autosync: null, settings: {}, config: {}, paths: {}, places: {}, scanning: false,
+  view: 'projects', projects: new Map(), rojo: new Map(), log: [], autosync: null, tasks: [], settings: {}, config: {}, paths: {}, places: {}, scanning: false,
   selected: null, search: '', pfilter: 'all', psort: 'recent', rfilter: 'all', afilter: 'all', activityLimit: 40,
   logsOpen: new Set(), rojoLogs: new Map(), lastRun: new Map(), repoInfo: new Map(), customIcons: {},
   openCommits: new Map(), // project -> Map(hash -> files[] | 'loading')
@@ -259,6 +259,8 @@ function pinfo(p) {
   const b = [];
   if (p.excluded) b.push(badge('', 'pause', 'Not synced'));
   if (p.inProgress) b.push(badge('error', 'alert', 'Merge in progress'));
+  const behindMain = !!(p.offMain && p.offMain.onlyMain);
+  if (behindMain) b.push(badge('warn', 'commit', `Not on ${p.offMain.def}`));
   if (show && errs.length) b.push(badge('error', 'alert', problemLabel(errs[0])));
   else if (show && warns.length) b.push(badge('warn', 'alert', problemLabel(warns[0])));
   if (p.changeCount) b.push(badge('warn', 'edit', `${p.changeCount}`));
@@ -266,7 +268,7 @@ function pinfo(p) {
   if (p.behind) b.push(badge('info', 'down', `${p.behind}`));
   if (!p.remote) b.push(badge('', '', 'Local only'));
   if (!b.length) b.push(badge('ok', 'check', 'Synced'));
-  return { badges: b, attention: !!(show || p.inProgress), probs, dismissed };
+  return { badges: b, attention: !!(show || p.inProgress || behindMain), probs, dismissed };
 }
 const lastWorked = name => { const p = S.projects.get(name); return p ? (p.lastWorked || p.lastCommitTime || 0) : 0; };
 const byRecent = (a, b) => (lastWorked(b.name) - lastWorked(a.name)) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
@@ -298,6 +300,20 @@ const studioBtn = (name, cls = 'btn primary', label) => {
     ? `<button class="${cls}" data-action="place-open" data-name="${esc(name)}" title="${esc(t.title)}">${ic('box', 14)}${label != null ? label : esc(t.label)}</button>`
     : `<button class="${cls}" data-action="studio-file" data-path="${esc(t.path)}" title="${esc(t.title)}">${ic('box', 14)}${label != null ? label : esc(t.label)}</button>`;
 };
+
+// ================================================================ live tasks
+const liveTasks = () => S.tasks.filter(t => t.state === 'running');
+const syncTask = () => S.tasks.find(t => t.id === 'autosync');
+const taskFor = name => S.tasks.find(t => t.state === 'running' && t.project === name);
+function taskRow(t) {
+  const icon = t.state === 'running' ? `<span class="spin">${ic('refresh', 13)}</span>` : ic(t.state === 'error' ? 'x' : 'check', 13);
+  const pct = t.progress != null ? Math.max(2, Math.min(100, Math.round(t.progress * 100))) : null;
+  const slow = t.state === 'running' && t.startedAt && Date.now() - t.startedAt > 4000;
+  const detail = `${esc(t.detail || '')}${slow ? `${t.detail ? ' · ' : ''}<span data-since="${t.startedAt}"></span>` : ''}`;
+  return `<div class="task ${t.state}" title="${esc(t.title + (t.detail ? '\n' + t.detail : ''))}"><span class="tic">${icon}</span>
+    <div class="tbody"><div class="tt">${esc(t.title)}</div>${detail ? `<div class="td">${detail}</div>` : ''}
+    ${pct != null && t.state === 'running' ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ''}</div></div>`;
+}
 
 // ================================================================ render core
 let raf = 0;
@@ -349,8 +365,10 @@ function lastRunInfo() {
 }
 function renderSync() {
   const a = S.autosync;
+  const live = syncTask();
   let dot = 'info', label = 'Checking AutoSync…';
-  if (a) {
+  if (live) { dot = 'info pulse'; label = `${live.mode === 'commit' ? 'Committing' : live.mode === 'pull' ? 'Pulling' : 'Syncing'} now <span class="faint" data-since="${live.startedAt}"></span>`; }
+  else if (a) {
     if (a.busy) { dot = 'info pulse'; label = 'Syncing now…'; }
     else if (a.state === 'Disabled') { dot = 'warn'; label = 'AutoSync paused'; }
     else if (a.state === 'Missing') { dot = 'error'; label = 'AutoSync not set up'; }
@@ -363,19 +381,27 @@ function renderSync() {
   if (a && a.next && a.state === 'Ready' && !a.busy) meta.push(`<span>Next sync in <b data-until="${a.next}"></b></span>`);
   if (start) meta.push(`<span>Last sync <span data-ago="${start.time}"></span>${problems ? ` · <span style="color:var(--red)">${problems} problem${problems > 1 ? 's' : ''}</span>` : ''}</span>`);
   const paused = a && a.state === 'Disabled';
-  const busy = a && a.busy;
+  const busy = (a && a.busy) || !!live;
   const u = S.update || {};
-  const upd = u.state === 'ready' ? `<button class="btn sm primary upd" data-action="update-install" title="Restart Project Hub to finish updating">${ic('refresh', 13)}Update to ${esc(u.version)}: restart</button>`
-    : u.state === 'downloading' ? `<div class="upd-note">${ic('pull', 12)} Downloading update ${esc(u.version || '')} · ${u.percent || 0}%</div>` : '';
-  setHTML($('#sync-card'), `${upd}
-    <div class="head"><span class="dot ${dot}"></span>${label}</div>
-    <div class="meta">${meta.join('') || '<span>Waiting for first sync</span>'}</div>
-    <div class="grid2">
+  const upd = u.state === 'ready' ? `<button class="btn sm primary upd" data-action="update-install" title="Restart Project Hub to finish updating">${ic('refresh', 13)}Update to ${esc(u.version)}: restart</button>` : '';
+  // "Now": everything running (sync first), plus jobs that just finished, so you can see how they ended.
+  const shown = S.tasks.slice(0, 3);
+  const more = S.tasks.length - shown.length;
+  const now = shown.length ? `<div class="now">${shown.map(taskRow).join('')}${more > 0 ? `<button class="linkbtn more" data-action="nav" data-v="activity">+${more} more</button>` : ''}</div>` : '';
+  const card = $('#sync-card');
+  if (!card._built) {
+    card.innerHTML = '<div id="sc-upd"></div><div class="head" id="sc-head"></div><div id="sc-now"></div><div class="meta" id="sc-meta"></div><div class="grid2" id="sc-btns"></div>';
+    card._built = true;
+  }
+  setHTML($('#sc-upd'), upd);
+  setHTML($('#sc-head'), `<span class="dot ${dot}"></span><span class="lbl">${label}</span>`);
+  setHTML($('#sc-now'), now);
+  setHTML($('#sc-meta'), live ? '' : (meta.join('') || '<span>Waiting for first sync</span>'));
+  setHTML($('#sc-btns'), `
       <button class="btn sm" data-action="sync" data-k="run" ${busy ? 'disabled' : ''} title="Commit, pull and push every project">${ic('refresh', 13)}Sync all</button>
       <button class="btn sm" data-action="sync" data-k="commit" ${busy ? 'disabled' : ''} title="Commit every project now, no pull or push">${ic('commit', 13)}Commit all</button>
       <button class="btn sm" data-action="sync" data-k="pull" ${busy ? 'disabled' : ''} title="Pull every project from GitHub now">${ic('pull', 13)}Pull all</button>
-      <button class="btn sm" data-action="sync" data-k="${paused ? 'resume' : 'pause'}" title="${paused ? 'Turn AutoSync back on' : 'Stop automatic syncing until you resume'}">${ic(paused ? 'play' : 'pause', 13)}${paused ? 'Resume' : 'Pause'}</button>
-    </div>`);
+      <button class="btn sm" data-action="sync" data-k="${paused ? 'resume' : 'pause'}" title="${paused ? 'Turn AutoSync back on' : 'Stop automatic syncing until you resume'}">${ic(paused ? 'play' : 'pause', 13)}${paused ? 'Resume' : 'Pause'}</button>`);
 }
 
 // ================================================================ views
@@ -434,6 +460,7 @@ VIEWS.projects = {
     if (det._html !== html) { const st = det.scrollTop; setHTML(det, html); det.scrollTop = st; }
   },
 };
+const workingBadge = name => { const t = taskFor(name); return t ? `<span class="badge info working" title="${esc(t.title)}"><span class="spin">${ic('refresh', 11)}</span>${esc(t.verb || 'Working')}</span>` : ''; };
 function projectRow(p) {
   const i = pinfo(p);
   const c = p.commits && p.commits[0];
@@ -448,7 +475,7 @@ function projectRow(p) {
   return `<div class="prow ${S.selected === p.name ? 'sel' : ''} ${!p.pending && p.gitType !== 'repo' ? 'dim' : ''}" data-action="select" data-name="${esc(p.name)}">
     ${avatar(p.name)}
     <div class="pmain"><div class="pname">${esc(p.name)}${branch}${game && game !== p.name ? `<span class="faint" style="font-weight:400;font-size:12px">${esc(game)}</span>` : ''}</div><div class="psub">${sub}</div></div>
-    <div class="badges">${serving}${i.badges.join('')}</div>
+    <div class="badges">${workingBadge(p.name)}${serving}${i.badges.join('')}</div>
   </div>`;
 }
 function projectDetail(p) {
@@ -522,7 +549,19 @@ function projectDetail(p) {
   return `
     <div class="dhead">${avatar(p.name, 'lg')}<div style="min-width:0"><h2>${esc(p.name)}</h2><div class="muted" style="font-size:12.5px">${sub}</div></div></div>
     <div class="dactions">${acts.join('')}</div>
-    ${banners}${body}`;
+    ${S.tasks.filter(t => t.project === p.name).map(t => `<div class="live-line">${taskRow(t)}</div>`).join('')}
+    ${offMainBanner(p)}${banners}${body}`;
+}
+// A project on a side branch only syncs that branch, so newer work on main never shows up on this PC.
+function offMainBanner(p) {
+  const o = p.offMain;
+  if (!o) return '';
+  const n = esc(p.name), def = esc(o.def), br = esc(p.branch);
+  const keep = o.onlyHere ? ` This branch also has ${o.onlyHere} commit${o.onlyHere > 1 ? 's' : ''} ${def} doesn't have; they stay safe on ${br}.` : '';
+  if (!o.onlyMain) return `<div class="banner info">${ic('commit', 17)}<div class="grow"><b>On branch ${br}, not ${def}.</b> AutoSync syncs ${br} only.${keep}</div><button class="btn sm" data-action="switch-main" data-name="${n}" data-def="${def}">Switch to ${def}</button></div>`;
+  return `<div class="banner warn">${ic('alert', 17)}<div class="grow"><b>This PC is on branch ${br}, so it's missing ${o.onlyMain} newer commit${o.onlyMain > 1 ? 's' : ''} on ${def}.</b>
+    <div style="margin-top:3px">AutoSync only syncs the branch you're on, so changes made to ${def} on your other PCs or on GitHub don't arrive here.${keep}</div></div>
+    <button class="btn sm primary" data-action="switch-main" data-name="${n}" data-def="${def}">Switch to ${def}</button></div>`;
 }
 // ---- Git & GitHub card
 function gitCard(p) {
@@ -586,7 +625,6 @@ async function repoDialogCreate(name) {
     fields: [{ id: 'repo', label: 'Repo name', value: name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') },
       { id: 'vis', type: 'select', label: 'Who can see it', value: 'private', options: [{ value: 'private', label: 'Private (only you)' }, { value: 'public', label: 'Public (anyone)' }] }], ok: 'Create repo' });
   if (!v) return;
-  toast('Creating the repo and uploading. Big projects take a minute…', 'info', 5000);
   const r = await act('git:createRemote', null, name, v.vis, v.repo);
   if (r && r.ok) toast('It\'s on GitHub now', 'ok');
 }
@@ -609,13 +647,11 @@ async function cloneDialog() {
   const list = repos.filter(r => !r.local && !r.isArchived).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   if (!list.length) { toast('Every repo on your GitHub is already on this PC', 'ok'); return; }
   openPalette(list.map(r => ({ label: r.nameWithOwner, hint: `${r.isPrivate ? 'private · ' : ''}updated ${ago(Date.parse(r.updatedAt))}`, icon: 'pull', search: `${r.nameWithOwner} ${r.description || ''}`, run: async () => {
-    toast(`Downloading ${r.nameWithOwner}…`, 'info', 4000);
     const res = await act('gh:clone', null, r.nameWithOwner);
     if (res && res.ok) { toast(`${res.name} is ready`, 'ok'); S.selected = res.name; S.search = ''; S.pfilter = 'all'; setView('projects'); }
   } })), 'Pick a GitHub repo to download to this PC…');
 }
 async function gitInitAction(name) {
-  toast(`Turning on version history for ${name}…`, 'info', 3000);
   const r = await act('git:init', null, name);
   if (r && r.ok) toast('Version history is on. Want it on GitHub too? Use "New repo".', 'ok', 6000);
 }
@@ -681,12 +717,10 @@ async function linkPlaceDialog(name) {
   if (v) act('place:link', 'Place linked', name, v.id);
 }
 async function wally(name) {
-  toast(`Running wally install for ${name}…`, 'info', 2500);
   const r = await act('project:wally', null, name);
   if (r && r.ok) toast('Wally packages installed', 'ok');
 }
 async function buildPlace(key) {
-  toast('Building with Rojo…', 'info', 2500);
   const r = await act('rojo:build', null, key);
   if (r && r.ok) toast('Built. Opening the test copy in Studio', 'ok');
 }
@@ -758,14 +792,15 @@ function rojoRow(r) {
 // ---------------------------------------------------------------- Activity
 VIEWS.activity = {
   title: 'Activity', fill: false,
-  sub: () => 'Everything AutoSync has done, newest first',
+  sub: () => 'What Project Hub is doing now, and everything AutoSync has done',
   actions: () => `<button class="btn" data-action="open-path" data-path="${esc(S.paths.log || '')}">${ic('text', 14)}Open log file</button>`,
   shell: () => `<div class="toolbar"><div class="seg" id="afilter"></div></div><div class="runs" id="runs"></div>`,
   update() {
     const problems = S.log.filter(e => e.level === 'error' || e.level === 'warn').length;
     setHTML($('#afilter'), [['all', 'All'], ['problems', `Problems${problems ? ` (${problems})` : ''}`], ['commit', 'Commits'], ['pull', 'Pulls'], ['push', 'Pushes'], ['clone', 'Clones'], ['restore', 'Restores']]
       .map(([v, l]) => `<button class="${S.afilter === v ? 'on' : ''}" data-action="seg" data-k="afilter" data-v="${v}">${l}</button>`).join(''));
-    setHTML($('#runs'), activityHtml());
+    const now = S.tasks.length ? `<div class="run now-card"><div class="run-head"><span class="dot ${liveTasks().length ? 'info pulse' : 'ok'}"></span><b>Happening now</b></div><div class="now">${S.tasks.map(taskRow).join('')}</div></div>` : '';
+    setHTML($('#runs'), now + activityHtml());
   },
 };
 const ENTRY_ICON = { commit: 'commit', pull: 'pull', push: 'push', clone: 'copy', conflict: 'alert', skip: 'alert', restore: 'undo', repair: 'zap', stopped: 'stop', error: 'x' };
@@ -1496,16 +1531,17 @@ document.addEventListener('click', async e => {
     case 'rescan': S.scanning = true; render(); hub.invoke('git:rescan'); break;
     case 'more-activity': S.activityLimit += 40; render(); break;
     case 'sync': {
-      const msgs = { run: 'Sync started. Results show up under Activity.', commit: 'Committing every project…', pull: 'Pulling every project…', pause: 'AutoSync paused', resume: 'AutoSync is back on' };
+      const msgs = { pause: 'AutoSync paused', resume: 'AutoSync is back on' };
       act('autosync:action', msgs[d.k], d.k); break;
     }
     case 'dismiss': dismissProject(d.name); break;
     case 'undismiss': { const m = { ...(S.settings.dismissed || {}) }; delete m[d.name]; setDismissed(m); break; }
     case 'dismiss-all': dismissAll(); break;
     case 'p-commit': commitDialog(d.name); break;
-    case 'p-sync': act('project:sync', `Syncing ${d.name}…`, d.name); break;
-    case 'p-push': act('project:push', 'Pushed', d.name); break;
-    case 'p-pull': act('project:pull', 'Pulled', d.name); break;
+    case 'p-sync': act('project:sync', null, d.name); break;
+    case 'switch-main': { const r = await act('git:switch', null, d.name, d.def, false); if (r && r.ok) act('project:pull', null, d.name); break; }
+    case 'p-push': act('project:push', null, d.name); break;
+    case 'p-pull': act('project:pull', null, d.name); break;
     case 'p-more': { const r = el.getBoundingClientRect(); projectMoreMenu(d.name, r.left, r.bottom + 4); break; }
     case 'unexclude': { const r = await act('config:set', `AutoSync is back on for ${d.name}`, { exclude: (S.config.exclude || []).filter(x => x !== d.name) }); if (r && r.config) S.config = r.config; render(); break; }
     case 'code-open': setView('code'); codeSetProject(d.name); break;
@@ -1519,7 +1555,7 @@ document.addEventListener('click', async e => {
     case 'update-check': act('update:check'); break;
     case 'update-install':
       if (C.tabs.some(t => t.dirty) && !confirm('Some files have unsaved changes. Restart and update anyway?')) break;
-      act('update:install', 'Updating. Project Hub will reopen by itself.'); break;
+      act('update:install'); break;
     case 'git-init': gitInitAction(d.name); break;
     case 'git-create': repoDialogCreate(d.name); break;
     case 'git-connect': repoDialogConnect(d.name); break;
@@ -1665,6 +1701,12 @@ hub.on('autosync:status', a => { S.autosync = a; render(); });
 hub.on('config:update', c => { S.config = c; render(); });
 hub.on('places:update', p => { S.places = p; for (const el of $$('#plist .prow, #rrows .rrow')) el._html = null; render(); });
 hub.on('update:status', u => { S.update = u; render(); });
+hub.on('tasks:update', list => {
+  const touched = new Set([...S.tasks, ...list].map(t => t.project).filter(Boolean));
+  S.tasks = list;
+  for (const el of $$('#plist .prow')) if (touched.has(el.dataset.key)) el._html = null;
+  render();
+});
 hub.on('icons:custom', m => { S.customIcons = m || {}; for (const el of $$('#plist .prow, #rrows .rrow')) el._html = null; render(); });
 hub.on('rojo:projects', list => { S.rojo = new Map(list.map(r => [r.key, r])); render(); });
 hub.on('rojo:serve', ({ key, serve }) => { const r = S.rojo.get(key); if (r) { r.serve = serve; render(); } });
@@ -1684,7 +1726,7 @@ hub.on('rojo:log', ({ key, line }) => {
 async function refreshSetup() { try { S.setup = await hub.invoke('setup:status'); render(); } catch { /* ignore */ } }
 (async function init() {
   const d = await hub.invoke('app:init');
-  S.paths = d.paths; S.settings = d.settings; S.config = d.config; S.autosync = d.autosync; S.scanning = d.scanning; S.places = d.places || {}; S.customIcons = d.customIcons || {};
+  S.paths = d.paths; S.settings = d.settings; S.config = d.config; S.autosync = d.autosync; S.tasks = d.tasks || []; S.scanning = d.scanning; S.places = d.places || {}; S.customIcons = d.customIcons || {};
   if (d.projects.length) S.projects = new Map(d.projects.map(p => [p.name, p]));
   S.rojo = new Map(d.rojo.map(r => [r.key, r]));
   S.log = d.log; indexLog();
