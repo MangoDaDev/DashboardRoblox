@@ -868,7 +868,7 @@ VIEWS.settings = {
         srow(!!su.ghUser, 'GitHub account', su.ghUser ? `Logged in as ${esc(su.ghUser)}` : 'Log in once so AutoSync can push and new projects get a repo.', su.gh ? sbtn('gh-login', 'Log in to GitHub', true) : ''),
         srow(su.rokit, 'Rokit', su.rokit ? 'Installed' : 'The tool manager that installs Rojo and Wally.', sbtn('install-rokit', 'How to install')),
         srow(!!su.rojo, 'Rojo', su.rojo ? `Installed (${esc(su.rojo)})` : 'Syncs your code into Studio.', su.rokit ? sbtn('install-rojo', 'Install Rojo', true) : ''),
-        srow(su.rojoPlugin, 'Rojo plugin in Studio', su.rojoPlugin ? 'Installed' : 'Lets Studio connect to Rojo.', su.rojo ? sbtn('install-rojo-plugin', 'Install plugin', true) : ''),
+        srow(su.rojoPlugin, 'Rojo plugin in Studio', su.rojoPlugin ? (su.rojoPluginReconnect ? 'Installed, with auto-reconnect' : 'Installed') : 'Lets Studio connect to Rojo.', su.rojo ? sbtn('install-rojo-plugin', 'Install plugin', true) : ''),
         srow(su.studio, 'Roblox Studio', su.studio ? 'Installed' : 'Install Roblox Studio from roblox.com/create.'),
         `<div class="setting"><span class="st ok">${ic('folder', 14)}</span><div class="grow"><div class="t">Projects folder</div><div class="d mono">${esc(c.projectsDir || '')}</div></div><button class="btn sm" data-action="pick-folder">${ic('folderOpen', 13)}Change…</button></div>`,
         srow(su.autosync, 'AutoSync', su.autosync ? 'Installed and scheduled' : 'The background sync is missing or incomplete on this PC.', sbtn('autosync', 'Set up AutoSync', true)),
@@ -899,6 +899,7 @@ VIEWS.settings = {
       </div>
       <div class="card"><h2>Rojo ${ic('server', 15)}</h2>
         ${tg('setting', 'autoConnectStudio', 'Auto-connect Rojo when I open a game in Studio', 'While Project Hub is open, opening one of your linked games in Studio (from anywhere) starts its Rojo and connects. Off = you press Connect yourself.', s.autoConnectStudio !== false)}
+        ${tg('setting', 'rojoReconnect', 'Reconnect Studio when Rojo restarts', 'Uses Project Hub\'s build of the Rojo 7.7 plugin (the official one plus auto-reconnect). When Rojo crashes or restarts, Studio connects again by itself as soon as it\'s back, and a game opened before its Rojo is ready connects once it is. Needs "Auto-connect Rojo" on and one Studio restart. Off = the official plugin goes back.', s.rojoReconnect !== false)}
         ${tg('setting', 'claudeMcp', 'Add Roblox Studio to Claude Code', 'If Claude Code is on this PC, adds Studio\'s MCP server (Roblox_Studio) to it so Claude can work in Studio. Does nothing if you don\'t have Claude Code.', s.claudeMcp !== false)}
         ${tg('setting', 'autoRestart', 'Auto re-serve', 'If a Rojo serve crashes or fails to start, keep trying again.', s.autoRestart)}
         ${num('setting', 'restartMaxDelay', 'Longest wait between retries', 'Retries wait 2s, then 4s, 8s… up to this.', s.restartMaxDelay, 2, 600, 'sec')}

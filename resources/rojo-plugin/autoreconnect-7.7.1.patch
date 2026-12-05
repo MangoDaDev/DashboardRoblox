@@ -1,0 +1,118 @@
+diff --git a/plugin/src/App/init.lua b/plugin/src/App/init.lua
+index e6e4dee..8abb624 100644
+--- a/plugin/src/App/init.lua
++++ b/plugin/src/App/init.lua
+@@ -174,6 +174,7 @@ function App:init()
+ end
+ 
+ function App:willUnmount()
++	self:stopAutoRejoin()
+ 	self:endSession()
+ 
+ 	self.waypointConnection:Disconnect()
+@@ -424,14 +425,62 @@ function App:tryAutoReconnect()
+ 				return true
+ 			end
+ 			Log.trace("Auto-reconnect found different server, not reconnecting")
++			-- [Project Hub] keep watching: connect when this place's project is served
++			self:startAutoRejoin(priorSyncInfo.projectName, true)
+ 			return false
+ 		end)
+ 		:catch(function()
+ 			Log.trace("Auto-reconnect did not find a server, not reconnecting")
++			-- [Project Hub] the place opened before Rojo was serving: connect as soon as it is
++			self:startAutoRejoin(priorSyncInfo.projectName, true)
+ 			return false
+ 		end)
+ end
+ 
++-- [Project Hub] After the server drops (crash, restart), poll until the same project is served again, then reconnect.
++-- Only when "Auto Reconnect" is on. Stops when the user connects/disconnects themselves, or after 10 minutes.
++function App:startAutoRejoin(projectName: string, quiet: boolean?)
++	if not Settings:get("autoReconnect") or not RunService:IsEdit() or self.serveSession ~= nil then
++		return
++	end
++	local token = {}
++	self.autoRejoinToken = token
++	if not quiet then
++		Log.info("Rojo server stopped, will reconnect to '{}' when it is serving again", projectName)
++		self:addNotification({
++			text = `Lost the Rojo server. Reconnecting to '{projectName}' as soon as it is back...`,
++			timeout = 10,
++		})
++	end
++	task.spawn(function()
++		local deadline = os.clock() + 600
++		while os.clock() < deadline do
++			task.wait(2)
++			if self.autoRejoinToken ~= token or self.serveSession ~= nil then
++				return
++			end
++			local ok, serverInfo = self:findActiveServer():await()
++			if self.autoRejoinToken ~= token or self.serveSession ~= nil then
++				return
++			end
++			if ok and serverInfo and serverInfo.projectName == projectName then
++				self.autoRejoinToken = nil
++				self.rejoinPending = projectName
++				Log.info("Rojo server for '{}' is back, reconnecting", projectName)
++				self:startSession()
++				return
++			end
++		end
++		if self.autoRejoinToken == token then
++			self.autoRejoinToken = nil
++		end
++	end)
++end
++
++function App:stopAutoRejoin()
++	self.autoRejoinToken = nil
++end
++
+ function App:checkSyncReminder()
+ 	local syncReminderMode = Settings:get("syncReminderMode")
+ 	if syncReminderMode == "None" then
+@@ -601,6 +650,7 @@ function App:useRunningConnectionInfo()
+ end
+ 
+ function App:startSession()
++	self:stopAutoRejoin()
+ 	local claimedLock, priorOwner = self:claimSyncLock()
+ 	if not claimedLock then
+ 		local msg = string.format("Could not sync because user '%s' is already syncing", tostring(priorOwner))
+@@ -686,6 +736,8 @@ function App:startSession()
+ 			})
+ 		elseif status == ServeSession.Status.Connected then
+ 			self.knownProjects[details] = true
++			self.lastConnectedProject = details
++			self.rejoinPending = nil
+ 			self:setPriorSyncInfo(host, port, details)
+ 			self:setRunningConnectionInfo(baseUrl)
+ 
+@@ -715,6 +767,15 @@ function App:startSession()
+ 			-- disconnection was from an error.
+ 			if details ~= nil then
+ 				Log.warn("Disconnected from an error: {}", details)
++				-- [Project Hub] the server went away: reconnect by itself when the same project is served again
++				local rejoinName = self.lastConnectedProject or self.rejoinPending
++				self.lastConnectedProject = nil
++				self.rejoinPending = nil
++				if rejoinName then
++					task.defer(function()
++						self:startAutoRejoin(rejoinName)
++					end)
++				end
+ 
+ 				self:setState({
+ 					appStatus = AppStatus.Error,
+@@ -830,6 +891,9 @@ function App:startSession()
+ end
+ 
+ function App:endSession()
++	self:stopAutoRejoin()
++	self.lastConnectedProject = nil
++	self.rejoinPending = nil
+ 	if self.serveSession == nil then
+ 		return
+ 	end

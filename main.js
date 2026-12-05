@@ -6,6 +6,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const os = require('os');
 const netMod = require('net');
+const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const { makeIconPng, makeIco } = require('./icon');
 
@@ -17,6 +18,7 @@ const CONFIG_FILE = path.join(AUTOSYNC_DIR, 'config.json');
 const LOCK_FILE = path.join(AUTOSYNC_DIR, 'autosync.lock');
 const STATUS_FILE = path.join(AUTOSYNC_DIR, 'status.json');
 const ROKIT = path.join(HOME, '.rokit', 'tool-storage');
+const ROKIT_EXE = path.join(HOME, '.rokit', 'bin', 'rokit.exe');
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
 const ROBLOX_DIR = path.join(LOCALAPPDATA, 'Roblox');
 const STUDIO_LOGS = path.join(ROBLOX_DIR, 'logs');
@@ -37,7 +39,7 @@ const SETTING_DEFAULTS = {
   autoRestart: true, restartMaxDelay: 60, rojoBasePort: 34872,
   scanIntervalMin: 2, showAttention: true,
   editorFontSize: 14, editorWordWrap: false, editorMinimap: true, editorTabSize: 4, editorAutoSave: false,
-  closeToTray: true, autoConnectStudio: true, autoUpdate: true, claudeMcp: true,
+  closeToTray: true, autoConnectStudio: true, autoUpdate: true, claudeMcp: true, rojoReconnect: true,
 };
 const settings = { ...SETTING_DEFAULTS, serving: [], shortcutsCreated: false, trayHintShown: false, dismissed: {}, placeLinks: {}, placeUnlinked: {}, serveHistory: [], pendingPublish: [] };
 try { Object.assign(settings, JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))); } catch { /* first run */ }
@@ -709,6 +711,7 @@ function pullProject(name) {
     }
     appendLog(`[${name}] pulled`);
     rescanOne(name);
+    await refreshRojoProjects();
     return { ok: true, done: `Downloaded ${plural(behind, 'new commit')} into ${name}` };
   }));
 }
@@ -893,6 +896,7 @@ async function switchBranch(name, branch, create) {
   else r = await git(dir, ['switch', branch]);
   if (!r.ok) return { ok: false, error: /would be overwritten|local changes/.test(r.err) ? 'You have uncommitted changes that clash with that branch. Commit first, then switch.' : r.err.trim().split('\n').pop() };
   await rescanOne(name);
+  await refreshRojoProjects();
   return { ok: true };
 }
 async function deleteProject(name) {
@@ -1013,20 +1017,31 @@ async function refreshRojoProjects() {
     let files = [];
     try { files = (await fsp.readdir(d.dir)).filter(f => /\.project\.json$/i.test(f)); } catch { continue; }
     files.sort((a, b) => (a === 'default.project.json' ? -1 : b === 'default.project.json' ? 1 : a.localeCompare(b)));
-    for (const f of files) {
-      const filePath = path.join(d.dir, f);
-      let port = settings.rojoBasePort || 34872, explicit = false, parseError = null, ids = {};
-      try {
-        const txt = (await fsp.readFile(filePath, 'utf8')).replace(/^\uFEFF/, '');
-        const m = txt.match(/"servePort"\s*:\s*(\d+)/);
-        if (m) { port = +m[1]; explicit = true; } else port = 34872;
-        try { const j = JSON.parse(txt); ids = { servePlaceIds: j.servePlaceIds, placeId: j.placeId, gameId: j.gameId, name: j.name }; } catch { parseError = 'Project file is not valid JSON'; }
-      } catch (e) { parseError = e.message; }
-      const r = resolveRojo(d.dir);
-      next.set(`${d.name}/${f}`, { key: `${d.name}/${f}`, name: d.name, dir: d.dir, file: f, filePath, port, explicit, parseError, ids, rojo: { version: r.version || null, note: r.note || null, missing: !r.exe } });
-    }
+    for (const f of files) { const r = await readRojoProject(d.name, d.dir, f); if (r) next.set(r.key, r); }
   }
   rojoProjects = next;
+  send('rojo:projects', rojoList());
+}
+async function readRojoProject(name, dir, f) {
+  const filePath = path.join(dir, f);
+  let port = 34872, explicit = false, parseError = null, ids = {};
+  try {
+    const txt = (await fsp.readFile(filePath, 'utf8')).replace(/^\uFEFF/, '');
+    const m = txt.match(/"servePort"\s*:\s*(\d+)/);
+    if (m) { port = +m[1]; explicit = true; }
+    try { const j = JSON.parse(txt); ids = { servePlaceIds: j.servePlaceIds, placeId: j.placeId, gameId: j.gameId, name: j.name }; } catch { parseError = 'Project file is not valid JSON'; }
+  } catch (e) { if (e.code === 'ENOENT') return null; parseError = e.message; }
+  const r = resolveRojo(dir);
+  return { key: `${name}/${f}`, name, dir, file: f, filePath, port, explicit, parseError, ids, rojo: { version: r.version || null, note: r.note || null, missing: !r.exe } };
+}
+// Re-read one project file right before serving it, so a fix or port change made a moment ago (in the editor,
+// by a pull, by hand) is used now instead of after the next scan.
+async function reloadRojoProject(key) {
+  const p = rojoProjects.get(key);
+  if (!p) return;
+  const fresh = await readRojoProject(p.name, p.dir, p.file);
+  if (JSON.stringify(fresh) === JSON.stringify(rojoProjects.get(key) || null)) return;
+  if (fresh) rojoProjects.set(key, fresh); else rojoProjects.delete(key);
   send('rojo:projects', rojoList());
 }
 function getServe(key) {
@@ -1069,22 +1084,40 @@ function endServeRecord(s) {
 // portOverride: serve on a different port than the project file says (used for a new unpublished place's
 // first session, so the Rojo plugin finds it on its default port). Auto-restarts keep the override.
 async function startServe(key, auto = false, portOverride = undefined) {
-  const proj = rojoProjects.get(key);
   const s = getServe(key);
-  if (!proj) return { ok: false, error: 'Project not found' };
   if (s.proc) return { ok: true };
   if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+  await reloadRojoProject(key);
+  const proj = rojoProjects.get(key);
+  if (!proj) return { ok: false, error: 'Project not found' };
+  if (s.proc) return { ok: true };
   if (!auto) { s.backoff = 0; s.restarts = 0; s.failNotified = false; }
   s.wantRunning = true;
+  s.pausedByToggle = false;
   setServing(key, true);
-  if (proj.parseError) return failStart(s, proj.parseError, false);
+  // Retryable: the file is often only broken for a moment (mid-edit, mid-pull), and it serves again once it's fixed.
+  if (proj.parseError) return failStart(s, `${proj.file}: ${proj.parseError}`, true);
   if (portOverride !== undefined) s.portOverride = portOverride;
   else if (!auto) s.portOverride = null;
   const port = s.portOverride || proj.port;
   const other = [...serves.values()].find(o => o !== s && o.proc && o.port === port);
-  if (other) return failStart(s, `Port ${port} is already used by ${projLabel(other.key)}. Change one of the ports.`, false);
-  if (!(await portFree(port))) return failStart(s, `Port ${port} is in use by another program`, true);
-  const r = resolveRojo(proj.dir);
+  if (other) return failStart(s, `Port ${port} is already used by ${projLabel(other.key)}. Change one of the ports (it starts by itself once the port is free).`, true);
+  if (!(await portFree(port))) {
+    const why = await freePortFromLeftoverRojo(s, port);
+    if (why) return failStart(s, why, true);
+  }
+  let r = resolveRojo(proj.dir);
+  // The project pins a Rojo version that isn't installed yet: install it (once) instead of quietly using another one.
+  if (r.note && !s.triedPinInstall && fs.existsSync(ROKIT_EXE)) {
+    s.triedPinInstall = true;
+    pushLog(s, `This project wants Rojo ${r.pinned}; installing it with Rokit…`);
+    const ins = await run(ROKIT_EXE, ['install'], { cwd: proj.dir, timeout: 180000 });
+    if (!ins.ok) pushLog(s, `Could not install Rojo ${r.pinned}: ${(ins.err || ins.out).replace(ANSI, '').trim().split('\n').pop()}`);
+    r = resolveRojo(proj.dir);
+    proj.rojo = { version: r.version || null, note: r.note || null, missing: !r.exe };
+    send('rojo:projects', rojoList());
+    if (s.proc) return { ok: true };
+  }
   if (!r.exe) return failStart(s, 'Rojo is not installed in Rokit (run: rokit add rojo-rbx/rojo)', false);
   if (s.proc) return { ok: true };
   s.port = port; s.version = r.version; s.lastError = null; s.retryAt = null; s.status = 'starting'; s.startedAt = Date.now();
@@ -1114,6 +1147,27 @@ async function startServe(key, auto = false, portOverride = undefined) {
   child.on('exit', code => onServeExit(key, child, code));
   emitServe(key);
   return { ok: true };
+}
+// Something already listens on our port. A rojo.exe whose parent is gone was left behind when Project Hub
+// crashed or was ended from Task Manager: stop it so this serve can start. Anything else is named in the error.
+async function freePortFromLeftoverRojo(s, port) {
+  const ps = `$c = Get-NetTCPConnection -LocalPort ${Number(port)} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($c) { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($c.OwningProcess)"; $par = $null
+  if ($p) { $par = Get-Process -Id $p.ParentProcessId -ErrorAction SilentlyContinue }
+  "$($c.OwningProcess)|$($p.Name)|$(if ($par) { $par.ProcessName } else { '' })" }`;
+  const res = await psRun(ps, 15000);
+  const [pidS, name = '', parent = ''] = (res.out || '').trim().split('|');
+  const pid = Number(pidS);
+  if (!pid) return `Port ${port} is in use by another program`;
+  const ours = [...serves.values()].some(o => o.proc && o.proc.pid === pid);
+  if (/^rojo(\.exe)?$/i.test(name) && !ours && (!parent || /^(project hub|electron)$/i.test(parent))) {
+    pushLog(s, `Stopping a leftover Rojo (pid ${pid}) that was still holding port ${port}`);
+    try { process.kill(pid); } catch { /* already gone */ }
+    for (let i = 0; i < 20; i++) { await new Promise(r => setTimeout(r, 150)); if (await portFree(port)) return null; }
+    return `Port ${port} is still held by an old Rojo (pid ${pid})`;
+  }
+  if (/^rojo(\.exe)?$/i.test(name)) return `Port ${port} is in use by another Rojo you started${parent ? ` (from ${parent})` : ''}. Stop it, or change this project's port.`;
+  return `Port ${port} is in use by ${name || 'another program'}${name ? ` (pid ${pid})` : ''}`;
 }
 function onServeExit(key, child, code) {
   if (child._done) return;
@@ -1158,7 +1212,7 @@ function failStart(s, reason, retryable, wasRunning = false) {
 }
 function stopServe(key) {
   const s = getServe(key);
-  s.wantRunning = false; s.restartNow = false;
+  s.wantRunning = false; s.restartNow = false; s.pausedByToggle = false;
   setServing(key, false);
   if (s.timer) { clearTimeout(s.timer); s.timer = null; }
   s.retryAt = null;
@@ -1336,6 +1390,47 @@ function syncAllPriorEndpoints() {
   }
   writePriorEndpoints(entries, true);
 }
+// ---- Project Hub's build of the Rojo Studio plugin: the official Rojo 7.7.1 plugin plus one addition
+// (resources/rojo-plugin/autoreconnect-7.7.1.patch): when the Rojo server goes away (crash, restart) Studio
+// reconnects by itself as soon as the same project is serving again, and a game opened before its Rojo is ready
+// connects once it is. Uses Rojo's own "Auto Reconnect" setting. Off = put the official plugin back.
+const ROJO_PLUGIN = path.join(ROBLOX_DIR, 'Plugins', 'RojoManagedPlugin.rbxm');
+const ROJO_PLUGIN_BACKUP = ROJO_PLUGIN + '.projecthub-original';
+const OUR_PLUGIN = path.join(RES_DIR, 'rojo-plugin', 'RojoManagedPlugin.rbxm');
+const OUR_PLUGIN_SERIES = '7.7.'; // same protocol as every Rojo 7.7.x server
+const fileHash = f => { try { return crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex'); } catch { return null; } };
+let ourPluginHash;
+function rojoPluginState() {
+  if (ourPluginHash === undefined) ourPluginHash = fileHash(OUR_PLUGIN);
+  const cur = fileHash(ROJO_PLUGIN);
+  const rojo = rokitTool('rojo-rbx', 'rojo', 'rojo.exe', null);
+  return { installed: !!cur, ours: !!cur && cur === ourPluginHash, fits: !!(rojo.version && rojo.version.startsWith(OUR_PLUGIN_SERIES)), rojo };
+}
+async function studioRunning() {
+  const r = await run('tasklist', ['/FI', 'IMAGENAME eq RobloxStudioBeta.exe', '/NH'], { timeout: 10000 });
+  return /RobloxStudioBeta/i.test(r.out || '');
+}
+let pluginBusy = false;
+async function ensureRojoPlugin() {
+  if (pluginBusy) return;
+  pluginBusy = true;
+  try {
+    const st = rojoPluginState();
+    if (!ourPluginHash || !st.installed) return;
+    if (settings.rojoReconnect && st.fits && !st.ours) {
+      fs.copyFileSync(ROJO_PLUGIN, ROJO_PLUGIN_BACKUP);
+      fs.copyFileSync(OUR_PLUGIN, ROJO_PLUGIN);
+      appendLog('[Project Hub] installed the auto-reconnecting Rojo plugin (the original is kept as RojoManagedPlugin.rbxm.projecthub-original)');
+      if (await studioRunning()) notify('rojo', 'Restart Studio once to finish setting up Rojo reconnect', 'After that, Studio reconnects to Rojo by itself whenever Rojo restarts.');
+    } else if (st.ours && (!settings.rojoReconnect || !st.fits)) {
+      // Turned off, or Rojo moved past 7.7: give back the official plugin for the installed Rojo.
+      if (st.fits && fs.existsSync(ROJO_PLUGIN_BACKUP)) fs.copyFileSync(ROJO_PLUGIN_BACKUP, ROJO_PLUGIN);
+      else if (st.rojo.exe) await run(st.rojo.exe, ['plugin', 'install'], { timeout: 60000 });
+      appendLog('[Project Hub] put back the official Rojo plugin');
+    }
+  } catch (e) { console.error('ensureRojoPlugin', e); }
+  finally { pluginBusy = false; }
+}
 const servedAt = (key, port, t) => settings.serveHistory.some(h => h.key === key && h.port === port && h.from - 60000 <= t && t <= h.to + 60000)
   || [...serves.values()].some(s => s.key === key && s.proc && s.port === port && s.runningSince && s.runningSince - 60000 <= t);
 function fileMtime(f) { try { return fs.statSync(f).mtimeMs; } catch { return Infinity; } }
@@ -1468,6 +1563,7 @@ async function pullLatest(name) {
   }
   appendLog(`[${name}] pulled`);
   rescanOne(name);
+  await refreshRojoProjects(); // the pull may have changed the project file (port, tree)
   return { pulled: behind };
 }
 async function openAndConnect(name) {
@@ -1651,8 +1747,12 @@ async function setupStatus() {
   ]);
   const rojo = rokitTool('rojo-rbx', 'rojo', 'rojo.exe', null);
   const studio = fs.existsSync(path.join(ROBLOX_DIR, 'Versions')) || fs.existsSync(path.join(ROBLOX_DIR, 'RobloxStudio'));
-  const rojoPlugin = fs.existsSync(path.join(ROBLOX_DIR, 'Plugins', 'RojoManagedPlugin.rbxm'));
+  await ensureRojoPlugin();
+  refreshRojoProjects().catch(() => {}); // e.g. Rojo was just installed: let the Serve buttons know
+  const ps = rojoPluginState();
+  const rojoPlugin = ps.installed;
   return {
+    rojoPluginReconnect: ps.ours,
     git: gitV.ok ? gitV.out.trim().replace('git version ', '') : null,
     gh: ghV.ok ? (ghV.out.match(/gh version ([\d.]+)/) || [])[1] || 'yes' : null,
     ghUser: user,
@@ -1675,6 +1775,7 @@ async function setupAction(kind) {
     const r = rokitTool('rojo-rbx', 'rojo', 'rojo.exe', null);
     if (!r.exe) return { ok: false, error: 'Install Rojo first' };
     const res = await run(r.exe, ['plugin', 'install'], { timeout: 60000 });
+    if (res.ok) await ensureRojoPlugin();
     return res.ok ? { ok: true } : { ok: false, error: res.err.trim() };
   }
   if (kind === 'install-rokit') { shell.openExternal('https://github.com/rojo-rbx/rokit#installation'); return { ok: true }; }
@@ -1932,6 +2033,7 @@ async function writeText(file, text, expectedMtime, eol, bom) {
   await fsp.mkdir(path.dirname(f), { recursive: true });
   await fsp.writeFile(f, out, 'utf8');
   const st2 = await fsp.stat(f);
+  if (/\.project\.json$/i.test(f)) refreshRojoProjects().catch(() => {});
   return { ok: true, mtime: st2.mtimeMs, size: st2.size };
 }
 async function createEntry(dir, name, isDir) {
@@ -2225,8 +2327,13 @@ function setSettings(patch) {
   if ('scanIntervalMin' in patch) scheduleScans();
   if ('autoConnectStudio' in patch) syncAllPriorEndpoints();
   if (patch.claudeMcp) ensureClaudeMcp();
+  if ('rojoReconnect' in patch) ensureRojoPlugin();
   if (patch.autoRestart === false) {
-    for (const s of serves.values()) if (s.timer) { clearTimeout(s.timer); s.timer = null; s.wantRunning = false; s.status = 'error'; s.retryAt = null; setServing(s.key, false); emitServe(s.key); }
+    // Remember what was waiting to retry, so turning it back on picks those serves up again.
+    for (const s of serves.values()) if (s.timer) { clearTimeout(s.timer); s.timer = null; s.wantRunning = false; s.pausedByToggle = true; s.status = 'error'; s.retryAt = null; emitServe(s.key); }
+  }
+  if (patch.autoRestart === true) {
+    for (const s of serves.values()) if (s.pausedByToggle && !s.proc) { s.pausedByToggle = false; startServe(s.key); }
   }
   return publicSettings();
 }
@@ -2343,6 +2450,7 @@ app.whenReady().then(async () => {
   setInterval(refreshAutosync, 15000);
 
   await refreshRojoProjects();
+  ensureRojoPlugin();
   for (const key of [...settings.serving]) {
     if (rojoProjects.has(key)) startServe(key, true);
     else setServing(key, false);
@@ -2354,5 +2462,15 @@ app.whenReady().then(async () => {
   // Mark logs from before this launch as seen, then watch Studio every few seconds.
   try { for (const f of fs.readdirSync(STUDIO_LOGS)) if (Date.now() - fs.statSync(path.join(STUDIO_LOGS, f)).mtimeMs > 5 * 60000) seenStudioLogs.add(f); } catch { /* no Studio */ }
   setInterval(() => studioWatch().catch(e => console.error('studioWatch', e)), 8000);
+  // A new Studio log = Studio just started: look a few times over the next seconds (while it opens the game)
+  // instead of waiting for the 8s timer, so its Rojo is serving by the time the plugin checks.
+  try {
+    let last = 0;
+    fs.watch(STUDIO_LOGS, (ev, f) => {
+      if (ev !== 'rename' || !/_Studio_.*\.log$/i.test(f || '') || Date.now() - last < 3000) return;
+      last = Date.now();
+      for (const ms of [1500, 3000, 5000, 8000, 12000]) setTimeout(() => studioWatch().catch(() => {}), ms);
+    });
+  } catch { /* no Studio logs folder yet */ }
   ensureClaudeMcp();
 });
