@@ -1154,12 +1154,13 @@ async function freePortFromLeftoverRojo(s, port) {
   const ps = `$c = Get-NetTCPConnection -LocalPort ${Number(port)} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($c) { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($c.OwningProcess)"; $par = $null
   if ($p) { $par = Get-Process -Id $p.ParentProcessId -ErrorAction SilentlyContinue }
-  "$($c.OwningProcess)|$($p.Name)|$(if ($par) { $par.ProcessName } else { '' })" }`;
+  "$($c.OwningProcess)|$($p.Name)|$(if ($par) { $par.ProcessName } else { '' })|$($p.ParentProcessId)" }`;
   const res = await psRun(ps, 15000);
-  const [pidS, name = '', parent = ''] = (res.out || '').trim().split('|');
+  const [pidS, name = '', parent = '', parentPid = ''] = (res.out || '').trim().split('|');
   const pid = Number(pidS);
   if (!pid) return `Port ${port} is in use by another program`;
-  const ours = [...serves.values()].some(o => o.proc && o.proc.pid === pid);
+  const ours = Number(parentPid) === process.pid || [...serves.values()].some(o => o.proc && o.proc.pid === pid);
+  if (ours) return `Port ${port} is still held by a Rojo this app is stopping`;
   if (/^rojo(\.exe)?$/i.test(name) && !ours && (!parent || /^(project hub|electron)$/i.test(parent))) {
     pushLog(s, `Stopping a leftover Rojo (pid ${pid}) that was still holding port ${port}`);
     try { process.kill(pid); } catch { /* already gone */ }

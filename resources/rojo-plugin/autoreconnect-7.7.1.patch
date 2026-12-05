@@ -1,5 +1,5 @@
 diff --git a/plugin/src/App/init.lua b/plugin/src/App/init.lua
-index e6e4dee..8abb624 100644
+index e6e4dee..fbe51ba 100644
 --- a/plugin/src/App/init.lua
 +++ b/plugin/src/App/init.lua
 @@ -174,6 +174,7 @@ function App:init()
@@ -90,7 +90,7 @@ index e6e4dee..8abb624 100644
  			self:setPriorSyncInfo(host, port, details)
  			self:setRunningConnectionInfo(baseUrl)
  
-@@ -715,6 +767,15 @@ function App:startSession()
+@@ -715,6 +767,16 @@ function App:startSession()
  			-- disconnection was from an error.
  			if details ~= nil then
  				Log.warn("Disconnected from an error: {}", details)
@@ -98,7 +98,8 @@ index e6e4dee..8abb624 100644
 +				local rejoinName = self.lastConnectedProject or self.rejoinPending
 +				self.lastConnectedProject = nil
 +				self.rejoinPending = nil
-+				if rejoinName then
++				-- Not when the user pressed Abort on the confirm dialog: that is a choice, not a drop.
++				if rejoinName and not string.find(tostring(details), "Aborted Rojo sync", 1, true) then
 +					task.defer(function()
 +						self:startAutoRejoin(rejoinName)
 +					end)
@@ -106,7 +107,7 @@ index e6e4dee..8abb624 100644
  
  				self:setState({
  					appStatus = AppStatus.Error,
-@@ -830,6 +891,9 @@ function App:startSession()
+@@ -830,6 +892,9 @@ function App:startSession()
  end
  
  function App:endSession()
