@@ -1689,6 +1689,102 @@ async function studioWatch() {
   } finally { watchBusy = false; }
 }
 
+// ================================================================ Close everything: linked Studio windows, all Rojo serves, then one full sync
+// Which running Studio windows belong to one of your projects. A window counts when (1) it was launched for a
+// linked place id, (2) it opened a place file inside a project folder, or (3) its Studio log (matched by start
+// time) shows a linked place id, e.g. a file that was published after opening, or a place opened from the start page.
+async function studioWindows() {
+  const script = [
+    '$t=@{}; Get-Process RobloxStudioBeta -ErrorAction SilentlyContinue | ForEach-Object { $t[[int]$_.Id]=$_.MainWindowTitle }',
+    `@(Get-CimInstance Win32_Process -Filter ${psq("Name='RobloxStudioBeta.exe'")} | ForEach-Object { [pscustomobject]@{ pid=[int]$_.ProcessId; cmd=[string]$_.CommandLine; started=$_.CreationDate.ToUniversalTime().ToString('o'); title=[string]$t[[int]$_.ProcessId] } }) | ConvertTo-Json -Compress`,
+  ].join('; ');
+  const r = await psRun(script, 20000);
+  let list = [];
+  try { const out = String(r.out || '').trim(); if (out) list = [].concat(JSON.parse(out)); } catch { return []; }
+  const byPlace = id => id && Object.keys(settings.placeLinks).find(n => String(settings.placeLinks[n].placeId) === String(id));
+  let logs = [];
+  try {
+    logs = (await fsp.readdir(STUDIO_LOGS)).filter(f => /_Studio_.*\.log$/i.test(f)).map(f => {
+      const m = f.match(/_(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z_Studio_/);
+      return m ? { file: path.join(STUDIO_LOGS, f), started: Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`) } : null;
+    }).filter(Boolean);
+  } catch { /* no Studio logs */ }
+  const dirs = [...projects.values()].filter(p => p.dir).map(p => ({ name: p.name, dir: path.resolve(p.dir).toLowerCase() + path.sep }));
+  for (const w of list) {
+    w.title = String(w.title || '').replace(/\s*-\s*Roblox Studio\s*$/i, '').trim();
+    const cmd = String(w.cmd || '');
+    let name = byPlace((cmd.match(/placeId:(\d+)/i) || [])[1]);
+    if (!name) {
+      const file = (cmd.match(/([A-Za-z]:\\[^"]+?\.rbxlx?)/i) || [])[1];
+      const hit = file && dirs.find(d => path.resolve(file).toLowerCase().startsWith(d.dir));
+      if (hit) name = hit.name;
+    }
+    if (!name) {
+      // Studio names its log after the second it started, so the process start time finds its log.
+      const started = Date.parse(w.started);
+      const names = new Set();
+      for (const l of logs) {
+        if (Math.abs(l.started - started) > 3000) continue;
+        try { names.add(byPlace((await parseStudioLog(l.file)).placeId) || null); } catch { names.add(null); }
+      }
+      if (names.size === 1) name = [...names][0];
+    }
+    w.project = name || null;
+  }
+  return list.map(({ pid, title, project }) => ({ pid, title, project }));
+}
+const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+async function closeEverythingPreview() {
+  const wins = await studioWindows();
+  return {
+    ok: true,
+    linked: wins.filter(w => w.project),
+    others: wins.filter(w => !w.project).length,
+    serves: [...serves.values()].filter(s => s.proc || s.timer).map(s => projLabel(s.key)),
+  };
+}
+let closingEverything = false;
+function closeEverything() {
+  if (closingEverything) return { ok: false, error: 'Already closing everything' };
+  closingEverything = true;
+  return track({ kind: 'job', verb: 'Closing', title: 'Closing everything', failTitle: "Couldn't close everything" }, async t => {
+    try {
+      const done = [], warn = [];
+      // 1. Studio: a normal close (like pressing X), so Studio still asks to save anything unsaved.
+      t.update({ detail: 'Finding your Studio windows…' });
+      const wins = (await studioWindows()).filter(w => w.project);
+      if (wins.length) {
+        t.update({ detail: `Closing ${plural(wins.length, 'Studio window')}…` });
+        await run('taskkill', wins.flatMap(w => ['/PID', String(w.pid)]), { timeout: 15000 });
+        const until = Date.now() + 30000;
+        let open = wins;
+        while ((open = open.filter(w => alive(w.pid))).length && Date.now() < until) {
+          t.update({ detail: `Waiting for Studio to close (${open.map(w => w.title || w.project).join(', ')}). Answer any "save changes?" question in Studio.` });
+          await new Promise(res => setTimeout(res, 1000));
+        }
+        const closed = wins.length - open.length;
+        if (closed) done.push(`closed ${plural(closed, 'Studio window')}`);
+        if (open.length) warn.push(`${open.map(w => w.title || w.project).join(', ')} ${open.length === 1 ? 'is' : 'are'} still open in Studio (probably asking whether to save)`);
+      }
+      // 2. Rojo: stop every serve and wait for them to exit.
+      const live = [...serves.values()].filter(s => s.proc || s.timer);
+      if (live.length) {
+        t.update({ detail: `Stopping ${plural(live.length, 'Rojo serve')}…` });
+        stopAll();
+        for (let i = 0; i < 40 && live.some(s => s.proc); i++) await new Promise(res => setTimeout(res, 125));
+        done.push(`stopped ${plural(live.length, 'Rojo serve')}`);
+      }
+      // 3. Sync: commit, pull and push every project (progress shows in the AutoSync card).
+      t.update({ detail: 'Starting a sync of every project…' });
+      const s = await autosyncAction('run');
+      if (s && s.ok === false) warn.push(`sync didn't start: ${s.error}`);
+      else done.push('syncing every project');
+      const line = done.join(', ') || 'Nothing was open';
+      return { ok: true, warn: warn.length > 0, done: line.charAt(0).toUpperCase() + line.slice(1), doneDetail: warn.join('. ') };
+    } finally { closingEverything = false; }
+  });
+}
+
 // ================================================================ setup (works on any PC)
 const scriptVersion = f => { try { const m = fs.readFileSync(f, 'utf8').match(/AutoSync-Version:\s*(\d+)/); return m ? +m[1] : 0; } catch { return -1; } };
 function findGh() {
@@ -2275,6 +2371,7 @@ function updateTray() {
     { label: running ? `${running} Rojo serve${running > 1 ? 's' : ''} running` : 'No Rojo serves running', enabled: false },
     { label: 'Stop all serves', enabled: running > 0, click: stopAll },
     { type: 'separator' },
+    { label: 'Close everything…', click: () => { showWindow(); send('ui:closeEverything'); } },
     { label: 'Quit Project Hub', click: quitApp },
   ]));
 }
@@ -2374,6 +2471,8 @@ const handlers = {
   'rojo:stop': key => stopServe(key),
   'rojo:restart': key => restartServe(key),
   'rojo:stopAll': () => stopAll(),
+  'everything:preview': () => closeEverythingPreview(),
+  'everything:close': () => closeEverything(),
   'rojo:setPort': (key, port) => setPort(key, port),
   'rojo:fixClashes': () => fixClashes(),
   'rojo:logs': key => getServe(key).logs,

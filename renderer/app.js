@@ -401,7 +401,8 @@ function renderSync() {
       <button class="btn sm" data-action="sync" data-k="run" ${busy ? 'disabled' : ''} title="Commit, pull and push every project">${ic('refresh', 13)}Sync all</button>
       <button class="btn sm" data-action="sync" data-k="commit" ${busy ? 'disabled' : ''} title="Commit every project now, no pull or push">${ic('commit', 13)}Commit all</button>
       <button class="btn sm" data-action="sync" data-k="pull" ${busy ? 'disabled' : ''} title="Pull every project from GitHub now">${ic('pull', 13)}Pull all</button>
-      <button class="btn sm" data-action="sync" data-k="${paused ? 'resume' : 'pause'}" title="${paused ? 'Turn AutoSync back on' : 'Stop automatic syncing until you resume'}">${ic(paused ? 'play' : 'pause', 13)}${paused ? 'Resume' : 'Pause'}</button>`);
+      <button class="btn sm" data-action="sync" data-k="${paused ? 'resume' : 'pause'}" title="${paused ? 'Turn AutoSync back on' : 'Stop automatic syncing until you resume'}">${ic(paused ? 'play' : 'pause', 13)}${paused ? 'Resume' : 'Pause'}</button>
+      <button class="btn sm danger span2" data-action="close-everything" title="Close your projects' Studio windows, stop every Rojo serve, then sync every project">${ic('quit', 13)}Close everything</button>`);
 }
 
 // ================================================================ views
@@ -1365,6 +1366,19 @@ async function refreshOpenFiles() {
 window.addEventListener('focus', () => { if (C.tabs.length) refreshOpenFiles(); });
 
 // ================================================================ one-click Studio + new project wizard
+// "Close everything": linked Studio windows (normal close, so Studio still asks to save), all Rojo serves, then Sync all.
+async function closeEverythingDialog() {
+  const p = await act('everything:preview');
+  if (!p || p.ok === false) return;
+  const li = arr => arr.length ? `<ul class="plain">${arr.map(x => `<li>${x}</li>`).join('')}</ul>` : '';
+  const studio = p.linked.length
+    ? `Close ${p.linked.length === 1 ? 'this Studio window' : `these ${p.linked.length} Studio windows`}${li(p.linked.map(w => `${esc(w.title || w.project)}${w.title && w.title !== w.project ? ` <span class="faint">(${esc(w.project)})</span>` : ''}`))}<small class="faint">Studio still asks before closing anything unsaved.${p.others ? ` ${p.others === 1 ? "1 other Studio window isn't" : `${p.others} other Studio windows aren't`} linked to a project and stay${p.others === 1 ? 's' : ''} open.` : ''}</small>`
+    : `No Studio windows of your projects are open${p.others ? ` (${p.others} other${p.others === 1 ? '' : 's'} stay${p.others === 1 ? 's' : ''} open)` : ''}.`;
+  const rojo = p.serves.length ? `Stop ${p.serves.length === 1 ? 'Rojo for' : `all ${p.serves.length} Rojo serves:`} ${esc(p.serves.join(', '))}.` : 'No Rojo serves are running.';
+  const html = `<ol class="steps-list"><li>${studio}</li><li>${rojo}</li><li>Sync every project: commit, pull and push.</li></ol>`;
+  const r = await modal({ title: 'Close everything?', fields: [{ type: 'note', html }], ok: 'Close everything', danger: true });
+  if (r) act('everything:close');
+}
 async function openConnect(name) {
   const r = await act('studio:openConnect', null, name);
   if (r && r.pullWarning) toast(r.pullWarning, 'error', 9000);
@@ -1450,6 +1464,7 @@ function commandItems() {
   const paused = S.autosync && S.autosync.state === 'Disabled';
   cmd(paused ? 'Resume AutoSync' : 'Pause AutoSync', '', () => act('autosync:action', paused ? 'AutoSync is back on' : 'AutoSync paused', paused ? 'resume' : 'pause'), paused ? 'play' : 'pause');
   cmd('Stop all Rojo serves', '', () => act('rojo:stopAll', 'Stopped all Rojo serves'), 'stop');
+  cmd('Close everything…', 'close linked Studio windows, stop Rojo, sync all', () => closeEverythingDialog(), 'quit');
   cmd('Give each Rojo project a free port', '', () => act('rojo:fixClashes', 'Ports fixed'), 'zap');
   cmd('Find linked Studio places', '', () => act('place:detect', 'Scanning Studio logs…'), 'search');
   cmd('Dismiss all problems', '', dismissAll, 'check');
@@ -1574,6 +1589,7 @@ document.addEventListener('click', async e => {
     case 'rojo-stop': act('rojo:stop', null, d.key); break;
     case 'rojo-restart': act('rojo:restart', null, d.key); break;
     case 'rojo-stopall': act('rojo:stopAll', 'Stopped all Rojo serves'); break;
+    case 'close-everything': closeEverythingDialog(); break;
     case 'rojo-refresh': act('rojo:refresh'); break;
     case 'rojo-build': buildPlace(d.key); break;
     case 'rojo-logs':
@@ -1701,6 +1717,7 @@ hub.on('log:update', entries => { S.log = entries; indexLog(); render(); });
 hub.on('autosync:status', a => { S.autosync = a; render(); });
 hub.on('config:update', c => { S.config = c; render(); });
 hub.on('places:update', p => { S.places = p; for (const el of $$('#plist .prow, #rrows .rrow')) el._html = null; render(); });
+hub.on('ui:closeEverything', () => closeEverythingDialog());
 hub.on('update:status', u => { S.update = u; render(); });
 hub.on('tasks:update', list => {
   const touched = new Set([...S.tasks, ...list].map(t => t.project).filter(Boolean));
