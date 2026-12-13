@@ -1,4 +1,4 @@
-# AutoSync-Version: 7
+# AutoSync-Version: 8
 # AutoSync - commits, pulls and pushes every git repo in your projects folder,
 # and clones any GitHub repo you own that isn't in the folder yet.
 #
@@ -176,6 +176,50 @@ try {
     }).Count
     Set-Status "start" ""
 
+    # 0. Check GitHub for every project at once (6 at a time) instead of one by one: that network wait is most
+    # of a sync. Fetching never touches your files, so the per-project steps below stay one at a time and only
+    # fetch again for a project whose check failed here (with the usual retry).
+    $Prefetched = @{}
+    if ($doPull) {
+        $todo = New-Object System.Collections.Queue
+        foreach ($dir in $repoDirs) {
+            if ($Only -and $dir.Name -ne $Only) { continue }
+            if ($Exclude -contains $dir.Name.ToLower()) { continue }
+            if (-not (Test-Path (Join-Path $dir.FullName ".git") -PathType Container)) { continue }
+            if ((Invoke-Git $dir.FullName @("remote", "get-url", "origin") 30).Ok) { $todo.Enqueue($dir) }
+        }
+        if ($todo.Count -gt 1) {
+            Set-Status "prefetch" "" "$($todo.Count)"
+            $running = @()
+            $deadline = (Get-Date).AddMinutes(15)
+            while (($todo.Count -or $running.Count) -and (Get-Date) -lt $deadline) {
+                while ($todo.Count -and $running.Count -lt 6) {
+                    $d = $todo.Dequeue()
+                    $psi = New-Object System.Diagnostics.ProcessStartInfo
+                    $psi.FileName = $GitExe
+                    $psi.Arguments = "-C `"$($d.FullName)`" fetch --quiet origin"
+                    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+                    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+                    $psi.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0"
+                    $psi.EnvironmentVariables["GCM_INTERACTIVE"] = "never"
+                    try {
+                        $pr = [System.Diagnostics.Process]::Start($psi)
+                        $running += ,@{ Name = $d.Name; P = $pr; O = $pr.StandardOutput.ReadToEndAsync(); E = $pr.StandardError.ReadToEndAsync() }
+                    } catch { }
+                }
+                Start-Sleep -Milliseconds 100
+                $still = @()
+                foreach ($r in $running) {
+                    if ($r.P.HasExited) { if ($r.P.ExitCode -eq 0) { $Prefetched[$r.Name] = $true } }
+                    else { $still += ,$r }
+                }
+                $running = $still
+                Set-Content $LockFile $LockText   # heartbeat
+            }
+            foreach ($r in $running) { try { $r.P.Kill() } catch { } }   # stuck: the per-project step fetches it again
+        }
+    }
+
     foreach ($dir in $repoDirs) {
         $repo = $dir.FullName
         $name = $dir.Name
@@ -249,7 +293,7 @@ try {
                 # Only pull when GitHub actually has something new. Pulling when nothing changed would set your
                 # in-progress edits aside and put them back for no reason, which can clash if a file is mid-save.
                 Set-Status "fetch" $name
-                $f = Invoke-GitNet $repo @("fetch", "--quiet", "origin")
+                $f = if ($Prefetched.ContainsKey($name)) { @{ Ok = $true } } else { Invoke-GitNet $repo @("fetch", "--quiet", "origin") }
                 if (-not $f.Ok) { Write-Log "[$name] PULL FAILED (will retry next sync): $(Short $f.All)"; continue }
                 $behind = 0; [void][int]::TryParse((Invoke-Git $repo @("rev-list", "--count", "HEAD..@{u}")).Out, [ref]$behind)
                 if ($behind -gt 0) { Set-Status "pull" $name "$behind" }

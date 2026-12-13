@@ -1405,7 +1405,6 @@ async function newProjectWizard(preset = {}) {
         hint: templates.length ? '' : 'Tip: add your own template places in Settings → Templates.' },
       { id: 'github', type: 'select', label: 'GitHub', value: ghOk ? 'private' : 'none', options: ghOk ? [{ value: 'private', label: `New private repo on ${setup.ghUser}` }, { value: 'public', label: `New public repo on ${setup.ghUser}` }, { value: 'none', label: "Don't make a repo (local only)" }] : [{ value: 'none', label: 'GitHub isn\'t set up yet. See Settings → Setup' }] },
       { id: 'light', type: 'check', label: 'Light copy: only the code Rojo syncs and setup files (skips asset packs, designs, references). Faster, but leaves those folders out.', value: false },
-      { id: 'wally', type: 'check', label: 'Install Wally packages (when the project uses Wally)', value: true },
       { id: 'open', type: 'check', label: 'Start Rojo and open it in Studio when it\'s ready', value: true },
     ],
     ok: 'Create project',
@@ -1416,7 +1415,7 @@ async function newProjectWizard(preset = {}) {
   const state = {};
   const draw = (done) => {
     ov.innerHTML = `<div class="modal wide"><h2>${done ? (done.ok ? `${ic('check', 18)} ${esc(done.name)} is ready` : 'Something went wrong') : `Creating ${esc(v.name.trim())}…`}</h2>
-      <div class="steps">${CREATE_STEPS.filter(([k]) => k !== 'wally' || state.wally).filter(([k]) => k !== 'studio' || v.open).map(([k, label]) => {
+      <div class="steps">${CREATE_STEPS.filter(([k]) => k !== 'studio' || v.open).map(([k, label]) => {
         const s = state[k] || {};
         const icon = s.state === 'ok' ? `<span class="st ok">${ic('check', 14)}</span>` : s.state === 'error' ? `<span class="st error">${ic('x', 14)}</span>` : s.state === 'skip' ? '<span class="st skip">–</span>' : s.state === 'run' ? `<span class="st run spin">${ic('refresh', 14)}</span>` : '<span class="st"></span>';
         return `<div class="step ${s.state || ''}">${icon}<div><b>${label}</b>${s.detail ? `<div class="faint">${esc(s.detail)}</div>` : ''}</div></div>`;
@@ -1427,7 +1426,7 @@ async function newProjectWizard(preset = {}) {
   const off = hub.on('create:progress', p => { state[p.step] = p; draw(); });
   ov.onclick = null; // stray clicks must not hide the progress screen while it works
   draw();
-  const res = await hub.invoke('project:create', { name: v.name.trim(), source: v.source, place: v.place, github: v.github, wally: v.wally, open: v.open, light: v.light });
+  const res = await hub.invoke('project:create', { name: v.name.trim(), source: v.source, place: v.place, github: v.github, open: v.open, light: v.light });
   off();
   if (!res.ok && !state.error) state.error = { detail: res.error };
   draw(res);

@@ -502,6 +502,7 @@ function describeSync(st) {
     check: ['Checking', `Checking ${p} for changes`],
     commit: ['Saving', `Saving ${plural(n, 'changed file')} in ${p}`],
     fetch: ['Checking', `Checking GitHub for changes to ${p}`],
+    prefetch: ['Checking', `Checking GitHub for changes to ${plural(n, 'project')} at once`],
     pull: ['Downloading', `Downloading ${plural(n, 'new commit')} into ${p}`],
     push: ['Uploading', `Uploading ${plural(n, 'commit')} from ${p}`],
     pushbranch: ['Uploading', `Uploading ${p} to GitHub (branch ${st.detail})`],
@@ -514,7 +515,7 @@ function describeSync(st) {
   const count = st.total > 1 && st.step !== 'listrepos' && st.step !== 'clone' && st.index ? ` · project ${st.index} of ${st.total}` : '';
   return {
     id: 'autosync', kind: 'sync', state: 'running', verb: step[0], title: step[1], detail: `${what}${count}`,
-    project: ['listrepos', 'start'].includes(st.step) ? null : p || null,
+    project: ['listrepos', 'start', 'prefetch'].includes(st.step) ? null : p || null,
     progress: st.total > 1 && st.index ? Math.max(0, (st.index - 1) / st.total) : null,
     startedAt: Date.parse(st.startedAt) || Date.now(), mode: st.mode,
   };
@@ -1120,6 +1121,12 @@ async function startServe(key, auto = false, portOverride = undefined) {
   }
   if (!r.exe) return failStart(s, 'Rojo is not installed in Rokit (run: rokit add rojo-rbx/rojo)', false);
   if (s.proc) return { ok: true };
+  if (packagesNeedInstall(proj.dir)) {
+    s.status = 'starting'; emitServe(key);
+    await ensurePackages(proj.dir, line => pushLog(s, line));
+    if (s.proc) return { ok: true };
+    if (!s.wantRunning) { s.status = 'stopped'; emitServe(key); return { ok: true }; }
+  }
   s.port = port; s.version = r.version; s.lastError = null; s.retryAt = null; s.status = 'starting'; s.startedAt = Date.now();
   pushLog(s, `Starting Rojo ${r.version} on port ${port}${r.note ? ` (${r.note})` : ''}`);
   let child;
@@ -1274,6 +1281,7 @@ async function buildPlace(key) {
   if (!proj) return { ok: false, error: 'Project not found' };
   const r = resolveRojo(proj.dir);
   if (!r.exe) return { ok: false, error: 'Rojo is not installed in Rokit' };
+  await ensurePackages(proj.dir);
   const outDir = path.join(app.getPath('userData'), 'builds');
   await fsp.mkdir(outDir, { recursive: true });
   const out = path.join(outDir, `${proj.name.replace(/[^\w.-]+/g, '_')}-${proj.file.replace(/\.project\.json$/i, '')}.rbxl`);
@@ -1281,6 +1289,57 @@ async function buildPlace(key) {
   if (!res.ok) return { ok: false, error: (res.err || res.out).replace(ANSI, '').trim().split('\n').slice(-2).join(' ') };
   const err = await shell.openPath(out);
   return { ok: !err, error: err || null, path: out };
+}
+// Wally packages aren't in git, so a fresh clone, a failed first install or a newly added dependency leaves
+// Packages/ missing or stale and Rojo fails on its $paths. Install them before serving or building when:
+// wally.toml exists and Packages/ (or ServerPackages/ with server deps) is missing, or wally.toml/wally.lock
+// changed since the last install. One install per folder at a time.
+const packageInstalls = new Map();
+function packagesNeedInstall(dir) {
+  let toml;
+  try { toml = fs.readFileSync(path.join(dir, 'wally.toml'), 'utf8'); } catch { return null; }
+  const mtime = f => { try { return fs.statSync(path.join(dir, f)).mtimeMs; } catch { return 0; } };
+  const want = [];
+  if (/^\[dependencies\][^[]*^\s*\w/m.test(toml) || /^\[shared-dependencies\][^[]*^\s*\w/m.test(toml)) want.push('Packages');
+  if (/^\[server-dependencies\][^[]*^\s*\w/m.test(toml)) want.push('ServerPackages');
+  if (/^\[dev-dependencies\][^[]*^\s*\w/m.test(toml)) want.push('DevPackages');
+  if (!want.length) return null;
+  const missing = want.filter(d => !mtime(d));
+  if (missing.length) return `${missing.join(' and ')} missing`;
+  const installed = Math.min(...want.map(mtime));
+  if (Math.max(mtime('wally.toml'), mtime('wally.lock')) > installed + 2000) return 'wally.toml changed';
+  return null;
+}
+async function ensurePackages(dir, log = () => {}) {
+  const why = packagesNeedInstall(dir);
+  if (!why) return { ok: true, skipped: true };
+  const k = dir.toLowerCase();
+  if (packageInstalls.has(k)) return packageInstalls.get(k);
+  const job = (async () => {
+    let w = rokitTool('upliftgames', 'wally', 'wally.exe', pinnedTool(dir, 'UpliftGames/wally'));
+    if ((!w.exe || w.note) && fs.existsSync(ROKIT_EXE) && /wally/i.test(['rokit.toml', 'aftman.toml'].map(f => { try { return fs.readFileSync(path.join(dir, f), 'utf8'); } catch { return ''; } }).join(''))) {
+      log('Installing Wally with Rokit…');
+      await run(ROKIT_EXE, ['install'], { cwd: dir, timeout: 180000 });
+      w = rokitTool('upliftgames', 'wally', 'wally.exe', pinnedTool(dir, 'UpliftGames/wally'));
+    }
+    if (!w.exe) { log('Wally packages are needed but Wally is not installed (run: rokit add UpliftGames/wally)'); return { ok: false, error: 'Wally is not installed in Rokit' }; }
+    log(`Installing Wally packages (${why})…`);
+    const r = await run(w.exe, ['install'], { cwd: dir, timeout: 600000 });
+    const out = (r.out + '\n' + r.err).replace(ANSI, '').trim();
+    if (r.ok) {
+      // Touch the folders so a lock file wally didn't change doesn't count as stale next time.
+      const now = new Date();
+      for (const d of ['Packages', 'ServerPackages', 'DevPackages']) { try { fs.utimesSync(path.join(dir, d), now, now); } catch { /* not used */ } }
+      log('Wally packages installed');
+      appendLog(`[${path.basename(dir)}] wally install (${why})`);
+      return { ok: true, output: out };
+    }
+    const error = out.split('\n').slice(-3).join(' ') || 'Wally failed';
+    log(`Wally install failed: ${error}`);
+    return { ok: false, error };
+  })();
+  packageInstalls.set(k, job);
+  try { return await job; } finally { packageInstalls.delete(k); }
 }
 async function wallyInstall(name) {
   const dir = repoDir(name);
@@ -2061,12 +2120,11 @@ async function createProject(opts, t) {
       else { repoUrl = (r.out.match(/https:\/\/github\.com\/\S+/) || [null])[0]; progress('github', 'ok', repoUrl || 'Repo created'); appendLog(`[${folder}] pushed new branch main`); }
     } else progress('github', 'skip', 'No GitHub repo');
     // 5. Packages
-    if (opts.wally && fs.existsSync(path.join(dir, 'wally.toml'))) {
+    if (packagesNeedInstall(dir)) {
       progress('wally', 'run');
-      const w = rokitTool('upliftgames', 'wally', 'wally.exe', pinnedTool(dir, 'UpliftGames/wally'));
-      const r = w.exe ? await run(w.exe, ['install'], { cwd: dir, timeout: 600000 }) : { ok: false, err: 'Wally not installed' };
-      progress('wally', r.ok ? 'ok' : 'error', r.ok ? 'Packages installed' : (r.err || '').replace(ANSI, '').trim().split('\n').pop());
-    }
+      const r = await ensurePackages(dir);
+      progress('wally', r.ok ? 'ok' : 'error', r.ok ? 'Packages installed' : `${r.error}. Serving it tries again.`);
+    } else progress('wally', 'skip', fs.existsSync(path.join(dir, 'wally.toml')) ? 'Already installed' : 'No packages to install');
     // 6. Show it everywhere, serve and open
     projects.set(folder, await scanRepo({ name: folder, dir, gitType: 'repo' }));
     send('project:update', projects.get(folder));
