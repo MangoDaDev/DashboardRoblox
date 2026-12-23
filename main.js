@@ -41,7 +41,7 @@ const SETTING_DEFAULTS = {
   editorFontSize: 14, editorWordWrap: false, editorMinimap: true, editorTabSize: 4, editorAutoSave: false,
   closeToTray: true, autoConnectStudio: true, autoUpdate: true, claudeMcp: true, rojoReconnect: true,
 };
-const settings = { ...SETTING_DEFAULTS, serving: [], shortcutsCreated: false, trayHintShown: false, dismissed: {}, placeLinks: {}, placeUnlinked: {}, serveHistory: [], pendingPublish: [] };
+const settings = { ...SETTING_DEFAULTS, serving: [], shortcutsCreated: false, trayHintShown: false, dismissed: {}, placeLinks: {}, placeUnlinked: {}, placeUnlinkedAt: {}, pcId: '', serveHistory: [], pendingPublish: [] };
 try { Object.assign(settings, JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))); } catch { /* first run */ }
 // v2 link rule: drop links guessed from Studio logs under the old (too loose) rule; they get re-detected safely.
 if (settings.linkRule !== 2) {
@@ -386,6 +386,7 @@ async function scanAll() {
     send('projects:all', [...projects.values()]);
     await pool(dirs, 5, async d => { const info = await scanRepo(d); projects.set(d.name, info); send('project:update', info); });
     await refreshRojoProjects();
+    if (syncSharedLinks()) { await fillPlaceInfo(); publishLinks(); }
     send('icons:custom', customIcons());
   } catch (e) { console.error('scanAll', e); }
   finally {
@@ -1398,6 +1399,72 @@ function linkProject(name, data) {
   links[name] = { placeId: String(data.placeId), universeId: data.universeId ? String(data.universeId) : null, at: data.at, source: data.source };
   return true;
 }
+// ---- Links shared between your PCs. Each PC writes the links it made itself to its own file in the project's repo
+// (.projecthub/place-<pc>.json), and AutoSync carries it to the others. One file per PC, so two PCs never edit the
+// same file and can't cause a pull conflict. A hand-made link beats a detected one; otherwise the newest wins.
+const SHARED_DIR = '.projecthub';
+function readSharedLinks(dir) {
+  const out = [];
+  let files; try { files = fs.readdirSync(path.join(dir, SHARED_DIR)); } catch { return out; }
+  for (const f of files) {
+    const pc = (f.match(/^place-([0-9a-f]+)\.json$/) || [])[1];
+    if (!pc) continue;
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(dir, SHARED_DIR, f), 'utf8'));
+      if (!/^\d{5,}$/.test(String(j.placeId))) continue;
+      out.push({ pc, placeId: String(j.placeId), universeId: /^\d+$/.test(String(j.universeId)) ? String(j.universeId) : null, at: Number(j.at) || 0, manual: j.manual === true, unlinked: j.unlinked === true });
+    } catch { /* half-written or broken: ignore */ }
+  }
+  return out;
+}
+function writeSharedLink(p, rec) {
+  if (p.gitType !== 'repo' || !p.remote || p.excluded) return; // nothing would carry it to another PC
+  if (!settings.pcId) { settings.pcId = crypto.randomBytes(4).toString('hex'); saveSettings(); }
+  try {
+    fs.mkdirSync(path.join(p.dir, SHARED_DIR), { recursive: true });
+    fs.writeFileSync(path.join(p.dir, SHARED_DIR, `place-${settings.pcId}.json`), JSON.stringify(rec, null, 2) + '\n');
+  } catch (e) { console.error('writeSharedLink', p.name, e.message); }
+}
+// Takes in links made on other PCs and shares the ones made here. Returns true when a link here changed.
+function syncSharedLinks(only) {
+  let changed = false;
+  for (const p of projects.values()) {
+    if (only && p.name !== only) continue;
+    const name = p.name;
+    const all = readSharedLinks(p.dir);
+    const others = all.filter(r => r.pc !== settings.pcId);
+    // An unlink cancels every older link of the project, on every PC.
+    const unlinkOf = l => all.find(r => r.unlinked && r.at > l.at);
+    const best = others.filter(r => !r.unlinked && !unlinkOf(r)).sort((a, b) => (b.manual - a.manual) || (b.at - a.at))[0];
+    let cur = settings.placeLinks[name];
+    const gone = cur && unlinkOf(cur);
+    if (gone) {
+      delete settings.placeLinks[name];
+      settings.placeUnlinked[name] = String(cur.placeId); settings.placeUnlinkedAt[name] = gone.at;
+      cur = null; changed = true;
+    }
+    if (best && (!cur || cur.placeId !== best.placeId)) {
+      const blocked = settings.placeUnlinked[name] === best.placeId && !(best.manual && best.at > (settings.placeUnlinkedAt[name] || Infinity));
+      const wins = !cur || (best.manual !== !!cur.manual ? best.manual : best.at > cur.at);
+      if (!blocked && wins) {
+        delete settings.placeUnlinked[name]; delete settings.placeUnlinkedAt[name];
+        cur = settings.placeLinks[name] = { placeId: best.placeId, universeId: best.universeId, at: best.at, source: 'your other PC', shared: true, ...(best.manual ? { manual: true } : {}) };
+        // What this PC said before is out of date now; left behind, it could come back later.
+        if (settings.pcId) try { fs.rmSync(path.join(p.dir, SHARED_DIR, `place-${settings.pcId}.json`), { force: true }); } catch { /* locked */ }
+        changed = true;
+      }
+    }
+    if (!cur || cur.shared) continue;
+    // Rewritten only when it says something new (not each time the place is opened), so it doesn't make endless commits.
+    const mine = all.find(r => r.pc === settings.pcId);
+    const disputed = mine && others.some(r => r.at >= mine.at && (r.unlinked || r.placeId !== cur.placeId));
+    if (!mine || mine.unlinked || mine.placeId !== cur.placeId || mine.manual !== !!cur.manual || (disputed && mine.at < cur.at)) {
+      writeSharedLink(p, { placeId: cur.placeId, universeId: cur.universeId || null, at: cur.at, ...(cur.manual ? { manual: true } : {}) });
+    }
+  }
+  if (changed) saveSettings();
+  return changed;
+}
 // ---- Rojo Studio plugin settings: which place last connected to which Rojo project/port
 function studioSettingsFiles() {
   let dirs = [];
@@ -1534,6 +1601,8 @@ async function detectPlaces() {
       if (names.length === 1) changed = linkProject(names[0], { placeId: info.placeId, universeId: info.universeId, at: t, source: 'Studio' }) || changed;
     }
   }
+  // 3. Links made on your other PCs, which AutoSync brought in with the project.
+  changed = syncSharedLinks() || changed;
   if (changed) saveSettings();
   await fillPlaceInfo();
   publishLinks();
@@ -1579,16 +1648,23 @@ function publicLinks() {
 async function linkPlace(name, input) {
   const m = String(input || '').match(/(\d{5,})/);
   if (!m) return { ok: false, error: 'Paste a place ID or a roblox.com/games/… link' };
-  delete settings.placeUnlinked[name];
+  delete settings.placeUnlinked[name]; delete settings.placeUnlinkedAt[name];
   settings.placeLinks[name] = { placeId: m[1], universeId: null, at: Date.now(), source: 'manual', manual: true };
   saveSettings();
   await fillPlaceInfo();
+  syncSharedLinks(name);
   publishLinks();
   return { ok: true };
 }
 function unlinkPlace(name) {
   const l = settings.placeLinks[name];
-  if (l) settings.placeUnlinked[name] = String(l.placeId);
+  if (l) {
+    const at = Date.now();
+    settings.placeUnlinked[name] = String(l.placeId); settings.placeUnlinkedAt[name] = at;
+    // Tell the other PCs too. Marked hand-made so it outranks the link it removes.
+    const p = projects.get(name);
+    if (p) writeSharedLink(p, { placeId: String(l.placeId), unlinked: true, manual: true, at });
+  }
   delete settings.placeLinks[name];
   saveSettings();
   publishLinks();
@@ -1635,6 +1711,7 @@ async function pullLatest(name) {
 }
 async function openAndConnect(name) {
   const fresh = await pullLatest(name);
+  if (syncSharedLinks(name)) { await fillPlaceInfo(); publishLinks(); } // the pull may have brought a link from another PC
   const res = await openAndConnectInner(name);
   return { ...res, pulled: fresh.pulled, pullWarning: fresh.warning || null };
 }
@@ -1751,7 +1828,7 @@ async function studioWatch() {
         notify('rojo', `${name} moved to its own Rojo port`, 'The temporary default port 34872 is free again. Opening the published game connects on the project\'s port.');
       }
     }
-    if (linked) { saveSettings(); await fillPlaceInfo(); publishLinks(); }
+    if (linked) { saveSettings(); await fillPlaceInfo(); syncSharedLinks(); publishLinks(); }
   } finally { watchBusy = false; }
 }
 
@@ -2038,7 +2115,7 @@ async function templateFiles(src, light) {
   let files;
   if (src.gitType === 'repo') files = (await git(src.dir, ['ls-files', '-z'])).out.split('\0').filter(Boolean);
   else files = await walkFiles(src.dir);
-  files = files.filter(f => !/\.rbxlx?(\.lock)?$/i.test(f) && !/^\.git\//.test(f));
+  files = files.filter(f => !/\.rbxlx?(\.lock)?$/i.test(f) && !/^\.git\//.test(f) && !f.startsWith(SHARED_DIR + '/')); // a copy is a different game
   if (!light) return files;
   const keep = new Set();
   for (const pj of files.filter(f => /^[^/]+\.project\.json$/i.test(f))) {
