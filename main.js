@@ -1276,17 +1276,24 @@ async function fixClashes() {
   }
   return { ok: true, changes };
 }
+// Turns a Rojo project into a place file at `out`, installing its Wally packages first if needed.
+async function buildPlaceFile(dir, file, out) {
+  const r = resolveRojo(dir);
+  if (!r.exe) return { ok: false, error: 'Rojo is not installed in Rokit' };
+  const pk = await ensurePackages(dir);
+  const res = await run(r.exe, ['build', file, '-o', out], { cwd: dir, timeout: 300000 });
+  if (res.ok) return { ok: true };
+  const why = (res.err || res.out).replace(ANSI, '').trim().split('\n').slice(-2).map(l => l.trim()).join(' ');
+  return { ok: false, error: pk.ok ? why : `${pk.error}. ${why}` };
+}
 async function buildPlace(key) {
   const proj = rojoProjects.get(key);
   if (!proj) return { ok: false, error: 'Project not found' };
-  const r = resolveRojo(proj.dir);
-  if (!r.exe) return { ok: false, error: 'Rojo is not installed in Rokit' };
-  await ensurePackages(proj.dir);
   const outDir = path.join(app.getPath('userData'), 'builds');
   await fsp.mkdir(outDir, { recursive: true });
   const out = path.join(outDir, `${proj.name.replace(/[^\w.-]+/g, '_')}-${proj.file.replace(/\.project\.json$/i, '')}.rbxl`);
-  const res = await run(r.exe, ['build', proj.file, '-o', out], { cwd: proj.dir, timeout: 300000 });
-  if (!res.ok) return { ok: false, error: (res.err || res.out).replace(ANSI, '').trim().split('\n').slice(-2).join(' ') };
+  const res = await buildPlaceFile(proj.dir, proj.file, out);
+  if (!res.ok) return res;
   const err = await shell.openPath(out);
   return { ok: !err, error: err || null, path: out };
 }
@@ -2098,6 +2105,14 @@ async function createProject(opts, t) {
       placePath = path.join(dir, `${folder}${path.extname(placeFrom)}`);
       fs.copyFileSync(placeFrom, placePath);
       progress('place', 'ok', path.basename(placePath));
+    } else if (opts.place && opts.place !== 'none') {
+      // Templates like Templatev6 keep no place file in the repo (it's built from the code), so there is nothing
+      // to copy. Build one, or Studio would have nothing to open.
+      progress('place', 'run', 'No place file to copy, so building one from the code…');
+      const out = path.join(dir, `${folder}.rbxl`);
+      const b = await buildPlaceFile(dir, 'default.project.json', out);
+      if (b.ok) placePath = out;
+      progress('place', b.ok ? 'ok' : 'error', b.ok ? `${path.basename(out)} (built from the code)` : `Could not build a place: ${b.error}`);
     } else progress('place', 'skip', 'No place file');
     // 3. Git (big templates can take a few minutes to add)
     current = 'git';
