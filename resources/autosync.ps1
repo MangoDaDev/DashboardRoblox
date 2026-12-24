@@ -1,4 +1,4 @@
-# AutoSync-Version: 8
+# AutoSync-Version: 9
 # AutoSync - commits, pulls and pushes every git repo in your projects folder,
 # and clones any GitHub repo you own that isn't in the folder yet.
 #
@@ -69,6 +69,19 @@ try {
 # stale when a run has made no progress for 30 minutes; then that stuck run is stopped and we take over.
 $label = if ($Shutdown) { "shutdown" } elseif ($Mode -ne "full") { $Mode } elseif ($Only) { "project" } else { "full" }
 $LockText = "$PID $label"
+# Project Hub reads the lock while we run. Set-Content fails if anyone has the file open, which used to end the
+# whole sync, so share the file, retry briefly, and never throw: a missed heartbeat is harmless.
+function Write-Lock {
+    $bytes = [System.Text.Encoding]::ASCII.GetBytes($LockText + "`r`n")
+    for ($i = 0; $i -lt 10; $i++) {
+        $fs = $null
+        try {
+            $fs = New-Object System.IO.FileStream($LockFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]"ReadWrite, Delete")
+            $fs.Write($bytes, 0, $bytes.Length)
+            return
+        } catch { Start-Sleep -Milliseconds 50 } finally { if ($fs) { $fs.Dispose() } }
+    }
+}
 
 # ---- live status for Project Hub: what this run is doing right now. Never allowed to break the sync.
 $RunStart = Get-Date
@@ -103,7 +116,7 @@ if (Test-Path $LockFile) {
         try { Stop-Process -Id $oldPid -Force -ErrorAction Stop; Write-Log "[autosync] stopped a stuck sync that made no progress for 30 minutes" } catch { }
     }
 }
-Set-Content $LockFile $LockText
+Write-Lock
 
 # ---- find git and gh once
 $GitExe = (Get-Command git -ErrorAction SilentlyContinue).Source
@@ -192,6 +205,7 @@ try {
             Set-Status "prefetch" "" "$($todo.Count)"
             $running = @()
             $deadline = (Get-Date).AddMinutes(15)
+            $lastBeat = Get-Date
             while (($todo.Count -or $running.Count) -and (Get-Date) -lt $deadline) {
                 while ($todo.Count -and $running.Count -lt 6) {
                     $d = $todo.Dequeue()
@@ -214,7 +228,7 @@ try {
                     else { $still += ,$r }
                 }
                 $running = $still
-                Set-Content $LockFile $LockText   # heartbeat
+                if (((Get-Date) - $lastBeat).TotalSeconds -ge 5) { Write-Lock; $lastBeat = Get-Date }   # heartbeat
             }
             foreach ($r in $running) { try { $r.P.Kill() } catch { } }   # stuck: the per-project step fetches it again
         }
@@ -223,7 +237,7 @@ try {
     foreach ($dir in $repoDirs) {
         $repo = $dir.FullName
         $name = $dir.Name
-        Set-Content $LockFile $LockText   # heartbeat: this run is still making progress
+        Write-Lock   # heartbeat: this run is still making progress
 
         try {
             # Leave git worktrees alone (tools/other sessions use them for in-progress work)
@@ -342,7 +356,7 @@ try {
 
     # 4. Clone GitHub repos you own that aren't in the folder yet (needs: gh auth login)
     if ($doClone) {
-        Set-Content $LockFile $LockText
+        Write-Lock
         Set-Status "listrepos" ""
         if ($GhExe) {
             $ghArgs = @("repo", "list")
@@ -357,7 +371,7 @@ try {
                     if ($Exclude -contains $r.name.ToLower()) { continue }
                     $target = Join-Path $ProjectsDir $r.name
                     if (Test-Path $target) { Write-Log "[clone] SKIPPED $($r.name): folder already exists"; continue }
-                    Set-Content $LockFile $LockText
+                    Write-Lock
                     Set-Status "clone" $r.name
                     $cl = Invoke-Proc $GitExe @("clone", "$($r.url).git", $target) 3600
                     if ($cl.Ok) { Write-Log "[clone] cloned new repo $($r.name)" } else { Write-Log "[clone] FAILED $($r.name): $(Short $cl.All)" }
